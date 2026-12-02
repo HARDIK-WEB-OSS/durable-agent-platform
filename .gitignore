@@ -40,3 +40,7 @@ models/
 .idea/
 Thumbs.db
 .DS_Store
+
+# database dumps (personal data)
+backups/
+*.dump

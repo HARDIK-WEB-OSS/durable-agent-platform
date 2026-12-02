@@ -175,8 +175,14 @@ async def record_failure(
             outcome = await requeue_or_dead_letter(
                 session, claim, error, delay, permanent=isinstance(exc, PermanentError)
             )
+        # Only the exception type: provider errors can echo model output; the full text is
+        # stored on the attempt row.
         log.warning(
-            "step %s attempt %s failed (%s) -> %s", claim.step_id, claim.attempt, error, outcome
+            "step %s attempt %s failed (%s) -> %s",
+            claim.step_id,
+            claim.attempt,
+            type(exc).__name__,
+            outcome,
         )
     except LeaseLostError:
         log.warning("step %s attempt %s failed after lease was lost", claim.step_id, claim.attempt)

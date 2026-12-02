@@ -78,7 +78,12 @@ def test_shadow_price_override_wins() -> None:
     assert shadow_cost("ollama_chat/qwen2.5:3b", 1_000_000, 0, ANCHOR, overrides) == 1.0
 
 
-def test_default_arms_are_two_local_models_and_no_strong_arm() -> None:
+def test_default_arms_are_two_local_models_and_no_strong_arm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Defaults only: a developer shell may export arm settings (e.g. STRONG_MODEL).
+    for var in ("CHEAP_MODEL", "MID_MODEL", "STRONG_MODEL", "LOCAL_ARMS_ENABLED"):
+        monkeypatch.delenv(var, raising=False)
     settings = Settings(_env_file=None, postgres_password="x")  # type: ignore[call-arg]
     arms = configured_arms(settings)
     assert {name: arm.model for name, arm in arms.items()} == {
@@ -181,3 +186,21 @@ def test_reasoning_effort_only_goes_to_hosted_reasoning_models() -> None:
     assert configured_arms(plain)["strong"].reasoning_effort is None
     assert configured_arms(off)["strong"].reasoning_effort is None
     assert configured_arms(reasoning)["mid"].reasoning_effort is None
+
+
+def test_local_arms_can_be_switched_off_for_hosts_without_ollama() -> None:
+    settings = Settings(
+        _env_file=None,  # type: ignore[call-arg]
+        postgres_password="x",
+        strong_model="gpt-4o-mini",
+        strong_api_key="k",
+        local_arms_enabled=False,
+    )
+    assert list(configured_arms(settings)) == ["strong"]
+
+
+def test_database_url_requests_tls_only_when_asked() -> None:
+    plain = Settings(_env_file=None, postgres_password="x")  # type: ignore[call-arg]
+    tls = Settings(_env_file=None, postgres_password="x", postgres_ssl=True)  # type: ignore[call-arg]
+    assert "ssl" not in plain.database_url
+    assert tls.database_url.endswith("?ssl=require")

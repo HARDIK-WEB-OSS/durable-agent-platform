@@ -6,11 +6,11 @@ steps, so an interrupted harness loses nothing), and grades runs that finished w
 harness was watching.
 
 Outcomes:
-    correct / incorrect   the agent finished, or hit its own limits (max turns, timeout,
-                          budget, context), and the answer was graded
+    correct / incorrect   the agent finished, or hit its own limits (max turns, budget,
+                          context), and the answer was graded
     error                 infrastructure failed (provider rate limit or outage, dead-lettered
-                          step). Not a wrong answer: excluded from accuracy, retried later
-                          with retry_errors=True.
+                          step, wall-clock timeout). Not a wrong answer: excluded from
+                          accuracy, retried later with retry_errors=True.
 
 Latency is split honestly: llm_s and tool_s are time spent inside calls; elapsed_s is the
 wall clock from the run's first claim to its end and includes queueing. Keep concurrency=1
@@ -44,6 +44,9 @@ log = logging.getLogger(__name__)
 Outcome = Literal["correct", "incorrect", "error"]
 LIVE = (RunStatus.PENDING, RunStatus.RUNNING)
 AGENT_STOP_PREFIX = "stopped:"
+# A wall-clock timeout measures the machine and the provider's rate limits, not the model:
+# max turns already bounds a model that loops. In evals it is an infrastructure error.
+TIMEOUT_STOP = "stopped: run exceeded its"
 
 
 class SplitGuardError(Exception):
@@ -65,6 +68,7 @@ class EvalConfig:
     concurrency: int = 1
     retry_errors: bool = False
     stop_after_errors: int = 5  # consecutive infrastructure errors before giving up on an arm
+    progress_every: int = 0  # print a PROGRESS line every N graded pairs (0 = off)
     poll_s: float = 0.5
 
 
@@ -74,6 +78,7 @@ class Metrics:
     shadow_usd: float = 0.0
     tokens_in: int = 0
     tokens_out: int = 0
+    reasoning_tokens: int = 0
     llm_calls: int = 0
     tool_calls: int = 0
     llm_s: float = 0.0
@@ -101,6 +106,7 @@ async def run_metrics(session: AsyncSession, run_id: uuid.UUID) -> Metrics:
         shadow_usd=sum(p.get("shadow_cost_usd", 0.0) for p in llm),
         tokens_in=sum(p.get("tokens_in", 0) for p in llm),
         tokens_out=sum(p.get("tokens_out", 0) for p in llm),
+        reasoning_tokens=sum(p.get("reasoning_tokens", 0) for p in llm),
         llm_calls=sum(p.get("calls", 1) for p in llm),
         tool_calls=len(tools),
         llm_s=sum(p.get("wall_s", 0.0) for p in llm),
@@ -115,6 +121,8 @@ async def judge(run: Run, task: SplitTask, ctx: GradingContext) -> tuple[Outcome
         result = await grade(task.task, answer, ctx)
         return ("correct" if result.correct else "incorrect"), result
     error = run.error or f"run {run.status.value}"
+    if run.status == RunStatus.FAILED and error.startswith(TIMEOUT_STOP):
+        return "error", Grade(False, error)
     if run.status == RunStatus.FAILED and error.startswith(AGENT_STOP_PREFIX):
         return "incorrect", Grade(False, error)
     return "error", Grade(False, error)
@@ -208,7 +216,14 @@ async def evaluate_arm(
     report(f"{arm}: {len(todo)} to do ({len(in_flight)} resumed), {len(done)} already graded")
 
     workers = [
-        Worker(f"eval-{arm}-{i}", sm, runtime.handlers(), engine_config, rng=random.Random(i))
+        Worker(
+            f"eval-{arm}-{i}",
+            sm,
+            runtime.handlers(),
+            engine_config,
+            rng=random.Random(i),
+            run_filter={"eval": cfg.name, "arm": arm},
+        )
         for i in range(cfg.concurrency)
     ]
     worker_tasks = [asyncio.create_task(w.run()) for w in workers]
@@ -250,17 +265,33 @@ async def evaluate_arm(
                     f"{result.detail[:70]} | llm {metrics.llm_s:.1f}s "
                     f"${metrics.paid_usd:.6f}"
                 )
+                if cfg.progress_every and (n % cfg.progress_every == 0 or n == len(todo)):
+                    report(progress_line(arm, n, len(todo), counts))
                 if consecutive_errors >= cfg.stop_after_errors and not stopped_early:
                     stopped_early = True
                     report(
                         f"{arm}: {consecutive_errors} infrastructure errors in a row; not "
-                        f"submitting more ({len(queue)} left). Re-run later with retry_errors."
+                        f"submitting more ({len(queue)} left). Re-run later with retry_errors. "
+                        f"Last error: {result.detail[:200]}"
                     )
     finally:
         for w in workers:
             w.stop.set()
         await asyncio.gather(*worker_tasks)
+    n = sum(counts.values())
+    report(
+        f"ARM_DONE {arm} graded={n}/{len(todo)} correct={counts['correct']} "
+        f"incorrect={counts['incorrect']} errors={counts['error']} "
+        f"stopped_early={stopped_early} not_submitted={len(queue)}"
+    )
     return counts
+
+
+def progress_line(arm: str, n: int, total: int, counts: Counter[str]) -> str:
+    return (
+        f"PROGRESS {arm} {n}/{total} correct={counts['correct']} "
+        f"incorrect={counts['incorrect']} errors={counts['error']}"
+    )
 
 
 @dataclass(frozen=True)

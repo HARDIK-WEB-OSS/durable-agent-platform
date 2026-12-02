@@ -48,6 +48,7 @@ async def main() -> int:
     parser.add_argument("--allow-paid", action="store_true", help="allow hosted (paid) arms")
     parser.add_argument("--final-test", action="store_true", help="allow the test split")
     parser.add_argument("--summary", action="store_true", help="print the table and exit")
+    parser.add_argument("--progress-every", type=int, default=0, help="PROGRESS line every N")
     args = parser.parse_args()
     logging.basicConfig(level=logging.WARNING)
 
@@ -86,6 +87,7 @@ async def main() -> int:
                 max_turns=args.max_turns,
                 concurrency=args.concurrency,
                 retry_errors=args.retry_errors,
+                progress_every=args.progress_every,
             )
             for arm in args.arms:
                 counts = await evaluate_arm(

@@ -1,9 +1,10 @@
 import asyncio
+import json
 import random
 import re
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, TypeVar
 
@@ -12,6 +13,7 @@ import litellm
 from litellm import acompletion
 from litellm.exceptions import (
     APIConnectionError,
+    BadRequestError,
     InternalServerError,
     RateLimitError,
     ServiceUnavailableError,
@@ -54,6 +56,18 @@ class TransientLLMError(LLMError):
     pass
 
 
+class ModelOutputError(LLMError):
+    """The provider rejected the model's own output (invalid JSON or tool call).
+
+    A model failure, not an infrastructure one: it counts as a bad reply, like invalid JSON
+    from a local model, instead of failing the step.
+    """
+
+
+MODEL_OUTPUT_CODES = ("tool_use_failed", "json_validate_failed")
+ACTION_FIELD = "tool"
+
+
 TRANSIENT_ERRORS: tuple[type[Exception], ...] = (
     Timeout,
     RateLimitError,
@@ -75,6 +89,7 @@ class ModelConfig(BaseModel):
     num_ctx: int | None = None
     requests_per_minute: float | None = None
     reasoning_effort: str | None = None
+    native_tools: bool = False
 
     @property
     def local(self) -> bool:
@@ -107,6 +122,7 @@ class LLMResult(BaseModel):
     wall_s: float
     calls: int
     truncated: bool = False
+    reasoning_tokens: int = 0  # part of tokens_out; logged separately for reasoning models
 
     def merged(self, later: "LLMResult") -> "LLMResult":
         return later.model_copy(
@@ -119,6 +135,7 @@ class LLMResult(BaseModel):
                 "wall_s": self.wall_s + later.wall_s,
                 "calls": self.calls + later.calls,
                 "truncated": self.truncated or later.truncated,
+                "reasoning_tokens": self.reasoning_tokens + later.reasoning_tokens,
             }
         )
 
@@ -135,6 +152,7 @@ class Completion:
     tokens_in: int
     tokens_out: int
     hit_max_tokens: bool
+    reasoning_tokens: int = 0
 
 
 ARM_NAMES = ("cheap", "mid", "strong")
@@ -154,7 +172,7 @@ def configured_arms(settings: Settings) -> dict[str, ModelConfig]:
     arms: dict[str, ModelConfig] = {}
     for arm in ARM_NAMES:
         model: str | None = getattr(settings, f"{arm}_model")
-        if not model:
+        if not model or (is_local_model(model) and not settings.local_arms_enabled):
             continue
         validate_price(model, settings.llm_shadow_anchor, settings.llm_price_overrides)
         local = is_local_model(model)
@@ -166,6 +184,7 @@ def configured_arms(settings: Settings) -> dict[str, ModelConfig]:
             num_ctx=settings.local_num_ctx if local else None,
             requests_per_minute=None if local else settings.llm_hosted_rpm,
             reasoning_effort=None if local else reasoning_effort(model, settings),
+            native_tools=not local and settings.llm_hosted_native_tools,
         )
     return arms
 
@@ -176,6 +195,7 @@ def litellm_kwargs(
     temperature: float,
     max_tokens: int,
     response_format: dict[str, Any] | None,
+    tools: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     kwargs: dict[str, Any] = {
         "model": model.model,
@@ -192,7 +212,10 @@ def litellm_kwargs(
         kwargs["api_base"] = model.api_base
     if model.reasoning_effort is not None:
         kwargs["reasoning_effort"] = model.reasoning_effort
-    if response_format is not None:
+    if tools:
+        kwargs["tools"] = tools
+        kwargs["tool_choice"] = "required"
+    elif response_format is not None:
         kwargs["response_format"] = response_format
     return kwargs
 
@@ -217,6 +240,11 @@ def ollama_payload(
         json_schema = response_format.get("json_schema")
         payload["format"] = json_schema["schema"] if json_schema else "json"
     return payload
+
+
+def reasoning_tokens(usage: Any) -> int:
+    details = getattr(usage, "completion_tokens_details", None)
+    return int(getattr(details, "reasoning_tokens", None) or 0)
 
 
 def estimate_tokens(text: str) -> int:
@@ -251,6 +279,36 @@ def json_schema_format(schema: type[BaseModel]) -> dict[str, Any]:
         "type": "json_schema",
         "json_schema": {"name": schema.__name__, "schema": schema.model_json_schema()},
     }
+
+
+def function_tools(schema: type[BaseModel], names: Sequence[str]) -> list[dict[str, Any]]:
+    """One native function per action name; its arguments are the schema minus ACTION_FIELD."""
+    params = schema.model_json_schema()
+    params["properties"] = {k: v for k, v in params["properties"].items() if k != ACTION_FIELD}
+    params["required"] = [k for k in params.get("required", []) if k != ACTION_FIELD]
+    params.pop("title", None)
+    return [
+        {"type": "function", "function": {"name": name, "parameters": params}} for name in names
+    ]
+
+
+def tool_call_content(message: Any) -> str | None:
+    """Turn the first native tool call back into the JSON the schema expects."""
+    calls = getattr(message, "tool_calls", None) or []
+    if not calls:
+        return None
+    function = calls[0].function
+    try:
+        args = json.loads(function.arguments or "{}")
+    except json.JSONDecodeError:
+        return str(function.arguments)
+    if not isinstance(args, dict):
+        return str(function.arguments)
+    return json.dumps({**args, ACTION_FIELD: function.name})
+
+
+def is_model_output_error(exc: BadRequestError) -> bool:
+    return any(code in str(exc) for code in MODEL_OUTPUT_CODES)
 
 
 def strip_code_fence(text: str) -> str:
@@ -291,6 +349,7 @@ class LLMClient:
         temperature: float = 0.0,
         max_tokens: int = 512,
         response_format: dict[str, Any] | None = None,
+        tools: list[dict[str, Any]] | None = None,
     ) -> LLMResult:
         validate_price(model.model, self.shadow_anchor, self.price_overrides)
         check_context(model, messages, max_tokens)
@@ -303,7 +362,7 @@ class LLMClient:
             try:
                 async with asyncio.timeout(self.timeout_s):
                     completion = await self.send(
-                        model, messages, temperature, max_tokens, response_format
+                        model, messages, temperature, max_tokens, response_format, tools
                     )
                 break
             except TRANSIENT_ERRORS as exc:
@@ -311,6 +370,10 @@ class LLMClient:
                     raise LLMCallError(model, calls, time.perf_counter() - start, exc) from exc
                 delay = backoff_seconds(calls, self.retry_base_s, self.retry_cap_s, self.rng)
                 await asyncio.sleep(delay)
+            except BadRequestError as exc:
+                if is_model_output_error(exc):
+                    raise ModelOutputError(str(exc)[-300:]) from exc
+                raise LLMCallError(model, calls, time.perf_counter() - start, exc) from exc
             except Exception as exc:
                 raise LLMCallError(model, calls, time.perf_counter() - start, exc) from exc
         end = time.perf_counter()
@@ -330,6 +393,7 @@ class LLMClient:
             wall_s=end - start,
             calls=calls,
             truncated=is_truncated(model, completion, max_tokens),
+            reasoning_tokens=completion.reasoning_tokens,
         )
 
     async def wait_for_slot(self, model: ModelConfig) -> None:
@@ -349,11 +413,12 @@ class LLMClient:
         temperature: float,
         max_tokens: int,
         response_format: dict[str, Any] | None,
+        tools: list[dict[str, Any]] | None = None,
     ) -> Completion:
         if model.local:
             payload = ollama_payload(model, messages, temperature, max_tokens, response_format)
             return await self.ollama_chat(model, payload)
-        kwargs = litellm_kwargs(model, messages, temperature, max_tokens, response_format)
+        kwargs = litellm_kwargs(model, messages, temperature, max_tokens, response_format, tools)
         return await self.litellm_chat(kwargs)
 
     async def ollama_chat(self, model: ModelConfig, payload: dict[str, Any]) -> Completion:
@@ -382,10 +447,27 @@ class LLMClient:
         response = await acompletion(timeout=self.timeout_s, **kwargs)
         choice = response.choices[0]
         return Completion(
-            content=choice.message.content or "",
+            content=tool_call_content(choice.message) or choice.message.content or "",
             tokens_in=response.usage.prompt_tokens,
             tokens_out=response.usage.completion_tokens,
             hit_max_tokens=getattr(choice, "finish_reason", None) == "length",
+            reasoning_tokens=reasoning_tokens(response.usage),
+        )
+
+    def rejected_reply(self, model: ModelConfig, wall_s: float) -> LLMResult:
+        """A reply the provider refused to return; it reports no usage, so none is counted."""
+        return LLMResult(
+            arm=model.arm,
+            model=model.model,
+            content="",
+            tokens_in=0,
+            tokens_out=0,
+            cost_usd=0.0,
+            shadow_cost_usd=0.0,
+            price_basis=price_basis(model.model, self.price_overrides),
+            latency_s=wall_s,
+            wall_s=wall_s,
+            calls=1,
         )
 
     async def complete_structured(
@@ -397,17 +479,31 @@ class LLMClient:
         temperature: float = 0.0,
         max_tokens: int = 512,
         repair_attempts: int = 1,
+        functions: Sequence[str] = (),
     ) -> tuple[T, LLMResult]:
+        """Ask for one schema-valid reply, repairing invalid ones up to repair_attempts times.
+
+        With `functions` and a native-tools model, each name is offered as a native function
+        and the called name fills the schema's ACTION_FIELD.
+        """
+        tools = function_tools(schema, functions) if functions and model.native_tools else None
         history = list(messages)
         total: LLMResult | None = None
         for _ in range(repair_attempts + 1):
-            result = await self.complete(
-                model,
-                history,
-                temperature=temperature,
-                max_tokens=max_tokens,
-                response_format=json_schema_format(schema),
-            )
+            start = time.perf_counter()
+            try:
+                result = await self.complete(
+                    model,
+                    history,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    response_format=json_schema_format(schema),
+                    tools=tools,
+                )
+            except ModelOutputError:
+                result = self.rejected_reply(model, time.perf_counter() - start)
+                total = result if total is None else total.merged(result)
+                continue
             total = result if total is None else total.merged(result)
             try:
                 return schema.model_validate_json(strip_code_fence(result.content)), total

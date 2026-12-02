@@ -3,6 +3,7 @@ import random
 import sqlite3
 from fractions import Fraction
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -214,3 +215,18 @@ def test_loading_refuses_changed_raw_files(tmp_path: Path) -> None:
     path.write_text(path.read_text() + "\n", encoding="utf-8")
     with pytest.raises(ManifestError, match="sha256"):
         load_split_tasks(raw, tmp_path, manifest)
+
+
+async def test_wall_clock_timeout_is_an_infrastructure_error_but_max_turns_is_not() -> None:
+    from dap.db.models import Run
+    from dap.evals.harness import judge
+    from dap.states import RunStatus
+
+    def failed(error: str) -> Run:
+        return Run(task="t", input={}, status=RunStatus.FAILED, error=error)
+
+    task: Any = None
+    ctx: Any = None
+    timeout = await judge(failed("stopped: run exceeded its 900 s time limit"), task, ctx)
+    turns = await judge(failed("stopped: reached max turns (8) without a final answer"), task, ctx)
+    assert (timeout[0], turns[0]) == ("error", "incorrect")

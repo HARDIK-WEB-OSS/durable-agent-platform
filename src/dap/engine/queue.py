@@ -30,8 +30,12 @@ class Claim:
 
 
 async def claim_next_step(
-    session: AsyncSession, worker_id: str, lease_seconds: float
+    session: AsyncSession,
+    worker_id: str,
+    lease_seconds: float,
+    run_filter: JsonDict | None = None,
 ) -> Claim | None:
+    """Claim the oldest ready step; with run_filter, only from runs whose input contains it."""
     stmt = (
         select(Step.id)
         .join(Run, Run.id == Step.run_id)
@@ -44,6 +48,8 @@ async def claim_next_step(
         .limit(1)
         .with_for_update(of=Step, skip_locked=True)
     )
+    if run_filter:
+        stmt = stmt.where(Run.input.contains(run_filter))
     step_id = await session.scalar(stmt)
     if step_id is None:
         return None

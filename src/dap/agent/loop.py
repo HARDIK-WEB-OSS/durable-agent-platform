@@ -31,7 +31,7 @@ from dap.agent.tools.base import truncate
 from dap.agent.tools.python_exec import DockerSandbox
 from dap.config import Settings
 from dap.db import repo
-from dap.db.models import Event, JsonDict, Run
+from dap.db.models import Event, JsonDict, RouterDecision, Run
 from dap.engine.runner import Handler, PermanentError, StepContext, StepResult, StepSpec
 from dap.llm.client import (
     ContextTooLongError,
@@ -46,8 +46,10 @@ from dap.llm.client import (
     record_llm_failure,
 )
 from dap.llm.embeddings import OllamaEmbedder
+from dap.router.policy import AUTO_ARM, RouterPolicy, load_policy
 
 STEP_MAX_ATTEMPTS = 3
+ROUTE_KIND = "agent.route"
 
 # Writes one event in its own short transaction: (session, *, run_id, step_id).
 EventWriter = Callable[..., Awaitable[object]]
@@ -114,8 +116,25 @@ async def submit_agent_run(
         "max_turns": max_turns,
     }
     run = await repo.create_run(session, task, run_input, budget_usd)
-    await repo.add_step(session, run.id, THINK_KIND, {"arm": arm, "turn": 1}, STEP_MAX_ATTEMPTS)
+    kind = ROUTE_KIND if arm == AUTO_ARM else THINK_KIND
+    await repo.add_step(session, run.id, kind, {"arm": arm, "turn": 1}, STEP_MAX_ATTEMPTS)
     return run
+
+
+async def record_decision(
+    session: AsyncSession, *, run_id: uuid.UUID, step_id: uuid.UUID, decision: JsonDict
+) -> JsonDict:
+    row = RouterDecision(
+        run_id=run_id,
+        step_id=step_id,
+        policy=decision["policy"],
+        arm=decision["arm"],
+        propensity=decision["propensity"],
+        context=decision["context"],
+    )
+    session.add(row)
+    await session.flush()
+    return {"router_decision_id": row.id}
 
 
 @dataclass(frozen=True)
@@ -124,9 +143,39 @@ class AgentRuntime:
     arms: Mapping[str, ModelConfig]
     toolbox: ToolProvider
     limits: AgentLimits = AgentLimits()
+    router: RouterPolicy | None = None
 
     def handlers(self) -> dict[str, Handler]:
-        return {THINK_KIND: self.think, ACT_KIND: self.act}
+        return {ROUTE_KIND: self.route, THINK_KIND: self.think, ACT_KIND: self.act}
+
+    async def route(self, ctx: StepContext) -> StepResult:
+        """Pick the arm for an "auto" run, once, before its first LLM call.
+
+        The decision is recorded once (a retry reuses it, so a random policy's draw and its
+        propensity stay consistent), and stored in router_decisions exactly once.
+        """
+        if self.router is None:
+            raise PermanentError("arm 'auto' needs a router policy (ROUTER_POLICY)")
+        router = self.router
+        async with ctx.sessionmaker() as session:
+            info = await load_run_info(session, ctx.claim.run_id)
+
+        async def decide() -> JsonDict:
+            return (await router.decide(info.task, info.input)).as_json()
+
+        decision = await ctx.external("router", decide)
+        if decision["arm"] not in self.arms:
+            raise PermanentError(f"router chose arm {decision['arm']!r}, not configured here")
+        await ctx.once(
+            "router_decision",
+            partial(
+                record_decision,
+                run_id=ctx.claim.run_id,
+                step_id=ctx.claim.step_id,
+                decision=decision,
+            ),
+        )
+        return StepResult(decision, next_step=self.think_spec(decision["arm"], 1))
 
     def stop_reason(self, info: RunInfo, turn: int) -> str | None:
         max_turns = info.input.get("max_turns") or self.limits.max_turns
@@ -156,9 +205,11 @@ class AgentRuntime:
         model = self.arms.get(arm_name)
         if model is None:
             raise PermanentError(f"arm {arm_name!r} is not configured on this worker")
-        messages = build_messages(info.task, self.tools_for(info), history)
+        tools = self.tools_for(info)
+        messages = build_messages(info.task, tools, history)
+        actions = [*tools, FINAL_ANSWER]
         try:
-            out = await ctx.external("llm", partial(self.call_llm, ctx, model, messages))
+            out = await ctx.external("llm", partial(self.call_llm, ctx, model, messages, actions))
         except ContextTooLongError as exc:
             reason = f"stopped: transcript no longer fits the context window ({exc})"
             return StepResult({"stopped": reason}, run_error=reason)
@@ -172,11 +223,15 @@ class AgentRuntime:
         return StepResult(out, next_step=StepSpec(ACT_KIND, act_input, STEP_MAX_ATTEMPTS))
 
     async def call_llm(
-        self, ctx: StepContext, model: ModelConfig, messages: list[Message]
+        self,
+        ctx: StepContext,
+        model: ModelConfig,
+        messages: list[Message],
+        actions: list[str],
     ) -> JsonDict:
         try:
             parsed, result = await self.llm.complete_structured(
-                model, messages, AgentAction, max_tokens=self.limits.max_tokens
+                model, messages, AgentAction, max_tokens=self.limits.max_tokens, functions=actions
             )
         except StructuredOutputError as exc:
             await self.log(ctx, partial(record_llm_call, result=exc.result, ok=False))
@@ -256,6 +311,10 @@ async def build_runtime(
         max_tokens=settings.agent_max_tokens,
         max_observation_chars=settings.agent_max_observation_chars,
     )
+    router = None
+    if settings.router_policy is not None:
+        embedder = OllamaEmbedder(settings.embedding_model, settings.ollama_api_base)
+        router = load_policy(settings.router_path, settings.router_policy, embedder)
     return AgentRuntime(
-        LLMClient.from_settings(settings), configured_arms(settings), toolbox, limits
+        LLMClient.from_settings(settings), configured_arms(settings), toolbox, limits, router
     )

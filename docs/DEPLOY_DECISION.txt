@@ -1,0 +1,95 @@
+DEPLOY DECISION - Production beta v0.1 (10-30 invited testers, $0)
+Researched: 2026-11-23, from the providers' official pages where they could be read.
+Re-check the chosen provider's page on the day you deploy; free tiers changed often in 2026.
+
+REQUIREMENTS
+- Always on, or a cold start that does not lose runs (runs are durable in Postgres, so a sleeping
+  worker resumes them on wake; acceptable but worse UX).
+- Postgres 16 + pgvector. One API process + one worker process. HTTPS. No card charges.
+- Nice to have: Docker on the host for the python_exec sandbox; enough RAM for the embedding
+  model used by search_docs.
+
+COMPARISON (free tier as of 2026-11-23)
+Provider              | Compute                         | Sleep / limits                    | Postgres+pgvector     | Docker sandbox | Card
+----------------------|---------------------------------|-----------------------------------|-----------------------|----------------|-----------------------------
+Oracle Always Free A1 | 2 OCPU + 12 GB total (Arm; cut  | Always on. Idle reclaim if for 7  | Self-hosted in compose| Yes            | Required for identity check
+ (VM)                 | from 4/24 in mid-2026), 200 GB  | days CPU p95, network AND memory  | (pgvector/pgvector:   |                | (temporary hold, not charged
+                      | block, 10 TB egress/month       | are all < 20%. "Out of host       | pg16, arm64 image)    |                | unless you upgrade to PAYG)
+                      |                                 | capacity" possible at create time |                       |                |
+Render free web svc   | ~512 MB, shared CPU, 750 h/month| Sleeps after 15 min idle, ~1 min  | Render PG expires     | No             | Not needed for free services
+                      |                                 | wake. Background workers not free | after 30 days -> Neon |                |
+Koyeb free            | 1 instance, 512 MB, 0.1 vCPU    | Scales to zero after 1 h idle     | Free PG 5 h/month only| No             | -
+Fly.io                | No free tier for new orgs       | Trial only (hours/days)           | -                     | -              | Required
+Railway free          | $1 credit/month after $5 trial  | Sleeps; $1 cannot run 24/7        | -                     | -              | Not needed
+HF Spaces (Docker)    | CPU Basic 2 vCPU/16 GB          | Docker Spaces now need a paid     | -                     | No             | -
+                      |                                 | plan (PRO) to create              |                       |                |
+Neon free (DB only)   | 100 CU-h/project/month          | Suspends after 5 min idle         | Yes, PG 16/17,        | -              | Not needed
+                      | 1 GB storage/project            |                                   | pgvector on all plans |                |
+Supabase free (DB)    | 500 MB per project, 2 projects  | Paused after 7 days low activity  | Yes                   | -              | Not needed
+
+Also checked: Groq's model list for this account (GET /openai/v1/models, 2026-11-23) has no
+embedding model, so query embeddings cannot come from the strong-arm provider.
+
+CHOICE: Oracle Cloud Always Free, one VM.Standard.A1.Flex instance (2 OCPU, 12 GB, Ubuntu 24.04
+arm64, 100 GB boot volume), running docker compose: caddy (HTTPS) + api + worker + postgres
+(pgvector) + ollama (embeddings only). PENDING YOUR OK: Oracle needs a credit/debit card for
+identity verification (see STOP below).
+
+WHY
+- It is the only option that runs everything: real separate worker process, Postgres we control
+  (pg_dump backups to disk), the Docker sandbox for python_exec, and an embedding model for
+  search_docs. The full product works, not a reduced demo.
+- Always on: the crash-resume demo shows a live restart instead of a cold start.
+- 12 GB is plenty: the measured app uses ~300 MB per process; Postgres ~200 MB; nomic-embed-text
+  ~0.5 GB.
+- Arm64 is fine: the digest-pinned python:3.11-slim index and pgvector/pgvector:pg16 both publish
+  linux/arm64; Ollama publishes arm64.
+
+FALLBACK (if you decline the card, or Oracle shows "out of host capacity" for several days)
+Render free web service (API + embedded worker in one process, EMBEDDED_WORKER=true, measured 288
+MiB) + Neon free Postgres. python_exec DISABLED, search_docs DISABLED (no embeddings on Groq), and
+the UI says so. Sleeps after 15 minutes; runs survive and resume on wake. docs/DEPLOY.txt already
+describes this path and will become the "plan B" section.
+
+RELATED DECISIONS (also in DECISIONS.txt)
+1. Arms in production: strong only (groq/openai/gpt-oss-120b). No local LLM arms on the VM.
+   2 Arm cores give roughly single-digit tokens/s for qwen2.5:3b, so an 8-turn task would take
+   minutes, and the measured accuracy is low (cheap: gsm8k 13/80; mid: 39/80 vs strong 77/80).
+   Routing v0.1 = "strong-only" policy, shown in the UI as such, with "learned router coming in
+   v0.2".
+2. search_docs: on the VM, Ollama serves only nomic-embed-text (CPU) for query embeddings. The demo
+   docs' vectors are computed once locally and shipped as seed data, so deploy does not depend on
+   embedding the corpus on the VM. On the Render fallback, search_docs is disabled.
+3. python_exec: enabled on the VM. The worker container reaches Docker through a socket proxy
+   that allows only the container calls the sandbox needs (no raw docker.sock in an
+   internet-facing container's reach). Details and threat notes come with STEP 6.
+4. Idle reclaim: the reclaim rule needs CPU, network AND memory all under 20%. Postgres + Ollama
+   with the embedding model kept loaded (OLLAMA_KEEP_ALIVE=-1) + api + worker stay above 20% of
+   12 GB memory (2.4 GB) in practice; this will be measured after deploy and noted in STATUS.
+
+GROQ QUOTA (shared, important)
+- Groq limits are per organization, not per API key, so a second key in the same account does NOT
+  protect the benchmark's quota. The binding limit seen on 2026-11-22 is 200,000 tokens/day for
+  gpt-oss-120b (plus the ~1,000 requests/day figure), i.e. about 50-100 agent tasks per day.
+- The beta's budget guard therefore tracks both requests and tokens per day and refuses new runs
+  at 80% of either. Per-user default: 5 runs/day (10 testers x 5 already reaches the daily
+  capacity).
+- Recommendation: open the beta only after the strong arm's train+val+test evals are finished, so
+  testers and the benchmark never compete for the same daily quota.
+
+STOP - needs your decision
+(a) Oracle sign-up needs a card (temporary authorization hold, removed by the bank in 3-5 days;
+    Always Free resources are not charged unless you upgrade the account to Pay As You Go).
+    Never click "Upgrade". OK to use Oracle, or go with the no-card Render + Neon fallback?
+(b) Confirm the beta opens only after the strong eval (incl. the test split) is done.
+
+Sources
+- https://docs.oracle.com/en-us/iaas/Content/FreeTier/resourceref.htm
+- https://docs.oracle.com/iaas/Content/GSG/Tasks/signingup_topic-Sign_Up_for_Free_Oracle_Cloud_Promotion.htm
+- https://render.com/docs/free
+- https://www.koyeb.com/docs/reference/instances , https://www.koyeb.com/pricing
+- https://fly.io/docs/about/pricing/ (no free allowance for new orgs; per community and docs)
+- https://docs.railway.com/pricing/free-trial
+- https://huggingface.co/docs/hub/en/spaces-overview
+- https://neon.com/docs/introduction/plans , https://neon.com/docs/extensions/pgvector
+- https://supabase.com/pricing , https://supabase.com/docs/guides/platform/free-project-pausing

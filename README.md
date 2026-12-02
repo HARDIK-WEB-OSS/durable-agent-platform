@@ -1,17 +1,87 @@
 # Durable Agent Platform with RL Router
 
 Runs AI agents on long multi-step jobs, survives worker crashes without losing progress or
-repeating side effects, and uses a contextual-bandit router to pick the cheapest LLM that can
-do each task well.
+repeating side effects, and routes each task to the cheapest LLM that can do it well, using a
+logistic-regression classifier and contextual bandits trained on graded runs. Every claim below
+comes with a benchmark number, including the places where the router loses.
 
-Work in progress. Benchmark numbers will be added once they are produced.
+<!-- RESULTS:START -->
+Results are pending: the train+val evaluation is still running.
+<!-- RESULTS:END -->
 
-## Run locally
+## Architecture
+
+```mermaid
+flowchart LR
+    client([client]) -->|POST /runs| api[FastAPI]
+    api -->|insert run + first step| pg[(Postgres + pgvector)]
+    subgraph workers[worker processes]
+        w1[worker] --- w2[worker]
+    end
+    pg -->|claim step: SKIP LOCKED + lease| workers
+    workers -->|heartbeat, fenced commit,<br/>next step| pg
+    workers -->|agent.route| router{{router policy}}
+    workers -->|agent.think| llm[LLM arms:<br/>cheap / mid local Ollama,<br/>strong Groq]
+    workers -->|agent.act| tools[tools: calculator,<br/>sql_query, search_docs,<br/>python_exec sandbox]
+    api -->|GET /metrics| prom([Prometheus])
+```
+
+A run is a chain of durable steps in Postgres. Workers claim steps with `FOR UPDATE SKIP
+LOCKED`, hold a lease they renew by heartbeat, and commit results fenced by
+`(worker, attempt)`, so a worker that lost its lease cannot overwrite the result of the worker
+that took over. An agent run is `agent.route` (only for arm `auto`) -> `agent.think` ->
+`agent.act` -> `agent.think` ... with one LLM call or one tool call per step.
+
+## Durability guarantees
+
+Stated exactly:
+
+- **Execution is at-least-once.** A step can run more than once if its worker dies or loses its
+  lease. Its result is committed at most once (fenced).
+- **Database effects are applied exactly once.** `ctx.once` commits the effect and its
+  idempotency key in one transaction.
+- **External effects (LLM calls, tool runs) are at-least-once, recorded once.** `ctx.external`
+  stores the result under an idempotency key, and a retried step reuses it. The call itself
+  repeats only if the worker dies between the call returning and its result committing. Every
+  real LLM call is logged, including such a repeat, so cost totals stay honest.
+- Status changes are checked twice: in code and by database triggers that reject illegal
+  transitions.
+
+The chaos test (`tests/chaos`) kills real worker processes with `process.kill` in the middle of
+runs and checks that every run finishes and no database effect is duplicated.
+
+### Crash demo
 
 ```powershell
-Copy-Item .env.example .env
-docker compose up -d
-uv run pytest
+uv run python scripts/crash_demo.py
+```
+
+The script submits a 20-step run, starts two worker processes, hard-kills (`process.kill`) the
+one that holds a step's lease after 5 steps are done, and prints every step's attempts and
+side effects. The surviving worker reclaims the expired lease and finishes the run; the report
+ends with `side-effect rows: 20 / 20   duplicates: 0` and `RESULT: PASS`.
+
+## Run locally in 3 commands
+
+```powershell
+Copy-Item .env.example .env          # set POSTGRES_PASSWORD (and STRONG_* for the hosted arm)
+docker compose --profile app up -d --build
+Invoke-RestMethod -Method Post http://localhost:8000/runs -ContentType "application/json" -Body '{"task": "What is 17 * 23 + 4?", "arm": "mid", "tools": ["calculator"]}'
+```
+
+This starts Postgres, runs the migrations, and starts the API on port 8000 and one worker. The
+containers use Ollama on the host (`ollama pull qwen2.5:3b`). For development without
+containers: `docker compose up -d`, `uv run alembic upgrade head`,
+`uv run python -m dap.engine.worker`, and
+`uv run uvicorn dap.api.main:create_app --factory`.
+
+Tests, in pieces:
+
+```powershell
+uv run pytest tests/unit
+uv run pytest tests/integration -m "integration and not docker"
+uv run pytest tests/integration/test_sandbox.py -m docker
+uv run pytest tests/chaos -m chaos
 ```
 
 ## LLM arms
@@ -244,3 +314,82 @@ it would be counted as model latency.
 `python_exec` echoes the value of a script's final bare expression, as a notebook does. Small
 models often end with `total` instead of `print(total)`. Only the agent's tool does this; graders
 run submitted code exactly as written.
+
+## How the router works
+
+The router picks one arm per task, before the agent's first LLM call. Its training data is
+the full-information eval: every arm ran every train and val task, so the router is trained and
+compared on what each arm actually did.
+
+**Reward.** `reward = grader score (0/1) - lambda * cost / cost_ref`, where `cost_ref` is the
+always-strong arm's mean cost per task on train. Results are reported for
+lambda in {0.1, 0.3, 1.0}; 0.3 is the headline setting.
+
+**Features** (`router/features.py`): family one-hot, question length, word and number counts,
+and counts of math, code and SQL keywords, plus a `nomic-embed-text` embedding of the question
+(`classification: ` prefix), reduced with PCA. Scaling and PCA live inside the sklearn pipeline,
+so they are fit only on training rows, and only on the training folds during CV.
+
+**Classifier router** (`router/classifier.py`). Two logistic regressions predict P(cheap
+passes) and P(mid passes). The cascade sends a task to cheap if P(cheap) >= t_cheap, else to mid
+if P(mid) >= t_mid, else to strong. The feature set and C are chosen by 5-fold stratified CV AUC
+on train; calibration is checked on the out-of-fold predictions. The thresholds are tuned on val.
+
+**Bandits** (`router/bandits.py`, NumPy only). Epsilon-greedy, LinUCB and linear Thompson
+sampling, each with a ridge model per arm: `A += x x^T`, `b += r x`, `theta = solve(A, b)`.
+LinUCB scores `theta.x + alpha * sqrt(x^T A^-1 x)`, computed with `solve`, never `inv`.
+Thompson draws `theta + v * solve(L^T, z)` with `A = L L^T`. Every decision returns its
+propensity: epsilon-greedy's exact probability, 1 for LinUCB, and a 200-draw Monte Carlo
+estimate for Thompson.
+
+**Baselines** (`router/baselines.py`): always-cheap, always-mid, always-strong, uniform random,
+and a family rule (each family's best arm by mean reward on train).
+
+**Offline evaluation** (`router/offline_eval.py`).
+- *Replay*: a bandit sees the train tasks as a stream (shuffled per seed), then the evaluation
+  tasks, and only ever observes the reward of the arm it picked. It is scored on the evaluation
+  part, averaged over 20 seeds, and regret is measured against the best arm for each task.
+- *IPS and doubly robust*: estimate a policy's value from logs of a different, randomized
+  policy that saw one arm per task. They are checked against the true value on 200 simulated
+  uniform-random logs; the DR reward model is fit on train-task logs only.
+
+**Protocol.** Everything is fit on train and chosen on val, then frozen in
+`docs/results/frozen_v1.json` before the test split is touched. The test split was evaluated
+exactly once (Phase 8).
+
+**At runtime.** Submit a run with `"arm": "auto"` and set `ROUTER_POLICY` (cheap, mid, strong,
+uniform, classifier or linucb). One durable `agent.route` step makes the decision. The decision
+is recorded once, so a retried step cannot re-draw a random choice, and it is written to
+`router_decisions` with its policy, arm, propensity and context. The `uniform` policy exists to
+collect clean logs for IPS/DR.
+
+Reproduce every table and plot:
+
+```powershell
+uv run python scripts/run_benchmark.py                             # val stage: tune and freeze
+uv run python scripts/run_benchmark.py --stage test --final-test   # test stage: frozen choices
+```
+
+## API
+
+`uv run uvicorn dap.api.main:create_app --factory --port 8000`
+
+| Method | Path | |
+|---|---|---|
+| POST | `/runs` | `{"task", "arm": cheap/mid/strong/auto, "tools"?, "sql_db"?, "budget_usd"?, "max_turns"?}`. The `Idempotency-Key` header returns the run it first created, even under concurrent retries. |
+| GET | `/runs/{id}` | status, result, error, LLM calls and cost |
+| GET | `/runs/{id}/events` | the run's append-only event log |
+| POST | `/runs/{id}/cancel` | pending/running -> cancelled; a step already running finishes, nothing new is claimed |
+| POST | `/feedback` | `{"message", "run_id"?}`: tester feedback, stored with the tester id |
+| GET | `/`, `/privacy`, `/terms` | plain-text about page ("not advice" notice), privacy notice, terms (public) |
+| GET | `/health` | database check |
+| GET | `/metrics` | Prometheus: `dap_runs{status}`, `dap_step_retries_total`, `dap_llm_calls_total{arm}`, `dap_llm_cost_usd_total{arm,basis}`, `dap_router_decisions_total{policy,arm}` |
+
+Auth: `API_TOKEN` is the operator token (sees every run); `API_TOKENS` holds one token per
+tester (`{"t01": "<token>"}`), and a tester only sees their own runs (others get 404). With no
+token set the API is open, for local development only: `APP_ENV=production` refuses to start
+without tester tokens, daily run caps (`RUNS_PER_TESTER_PER_DAY`, `RUNS_PER_DAY_TOTAL`, HTTP
+429 when used up) and a real database password. Metrics are read from the database at scrape
+time, so they are consistent across worker processes. Logs carry run ids and status codes, not
+task text, model output or client IPs (the access log is off). Tester guide:
+`docs/USER_GUIDE.txt`; operating the beta: `docs/DEPLOY.txt`.

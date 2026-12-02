@@ -7,7 +7,7 @@ from typing import Any
 import httpx
 import litellm
 import pytest
-from litellm.exceptions import AuthenticationError, RateLimitError, Timeout
+from litellm.exceptions import AuthenticationError, BadRequestError, RateLimitError, Timeout
 from pydantic import BaseModel, SecretStr
 
 from dap.llm import client as client_module
@@ -19,6 +19,8 @@ from dap.llm.client import (
     ModelConfig,
     StructuredOutputError,
     estimate_prompt_tokens,
+    function_tools,
+    reasoning_tokens,
 )
 from dap.llm.pricing import UnknownPriceError
 
@@ -362,3 +364,80 @@ async def test_reasoning_effort_is_sent_when_set(fake_litellm: FakeFactory) -> N
     await make_client().complete(HOSTED, ASK)
     assert fake.requests[0]["reasoning_effort"] == "low"
     assert "reasoning_effort" not in fake.requests[1]
+
+
+def test_reasoning_tokens_are_read_from_usage_details() -> None:
+    details = SimpleNamespace(reasoning_tokens=7)
+    assert reasoning_tokens(SimpleNamespace(completion_tokens_details=details)) == 7
+    assert reasoning_tokens(SimpleNamespace(completion_tokens_details=None)) == 0
+    assert reasoning_tokens(SimpleNamespace()) == 0
+
+
+class Action(BaseModel):
+    thought: str
+    tool: str
+    tool_input: str
+
+
+def tool_reply(name: str, arguments: str) -> SimpleNamespace:
+    call = SimpleNamespace(function=SimpleNamespace(name=name, arguments=arguments))
+    message = SimpleNamespace(content=None, tool_calls=[call])
+    return SimpleNamespace(
+        choices=[SimpleNamespace(message=message, finish_reason="tool_calls")],
+        usage=SimpleNamespace(prompt_tokens=20, completion_tokens=9),
+    )
+
+
+def model_output_rejected() -> Exception:
+    return BadRequestError(
+        'GroqException - {"error":{"code":"tool_use_failed","failed_generation":""}}',
+        model="groq/openai/gpt-oss-120b",
+        llm_provider="groq",
+    )
+
+
+def native_model() -> ModelConfig:
+    return ModelConfig(arm="strong", model="groq/openai/gpt-oss-120b", native_tools=True)
+
+
+def test_function_tools_drop_the_action_field() -> None:
+    tools = function_tools(Action, ["calculator", "final_answer"])
+    assert [t["function"]["name"] for t in tools] == ["calculator", "final_answer"]
+    params = tools[0]["function"]["parameters"]
+    assert set(params["properties"]) == {"thought", "tool_input"}
+    assert "tool" not in params["required"]
+
+
+async def test_native_tool_call_fills_the_action_field(monkeypatch: pytest.MonkeyPatch) -> None:
+    requests: list[dict[str, Any]] = []
+
+    async def fake(**kwargs: Any) -> SimpleNamespace:
+        requests.append(kwargs)
+        return tool_reply("final_answer", '{"thought": "done", "tool_input": "31"}')
+
+    monkeypatch.setattr(client_module, "acompletion", fake)
+    client = make_client(httpx.MockTransport(lambda r: httpx.Response(500)))
+    action, result = await client.complete_structured(
+        native_model(), [{"role": "user", "content": "hi"}], Action, functions=["final_answer"]
+    )
+    assert (action.tool, action.tool_input) == ("final_answer", "31")
+    assert requests[0]["tool_choice"] == "required"
+    assert "response_format" not in requests[0]
+    assert result.tokens_out == 9
+
+
+async def test_rejected_output_counts_as_a_bad_reply(fake_litellm: FakeFactory) -> None:
+    fake = fake_litellm([model_output_rejected(), model_output_rejected()])
+    client = make_client(httpx.MockTransport(lambda r: httpx.Response(500)))
+    with pytest.raises(StructuredOutputError) as info:
+        await client.complete_structured(
+            native_model(), [{"role": "user", "content": "hi"}], Action, functions=["a"]
+        )
+    assert info.value.result.calls == 2
+    assert info.value.result.cost_usd == 0.0
+    assert len(fake.requests) == 2
+
+
+def test_local_models_never_use_native_tools() -> None:
+    model = ModelConfig(arm="mid", model="ollama_chat/qwen2.5:3b")
+    assert not model.native_tools

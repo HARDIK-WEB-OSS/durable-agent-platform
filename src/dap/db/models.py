@@ -190,6 +190,7 @@ class EvalResult(Base):
     shadow_usd: Mapped[float] = mapped_column(Float)
     tokens_in: Mapped[int] = mapped_column(Integer)
     tokens_out: Mapped[int] = mapped_column(Integer)
+    reasoning_tokens: Mapped[int] = mapped_column(Integer, server_default="0")
     llm_calls: Mapped[int] = mapped_column(Integer)
     tool_calls: Mapped[int] = mapped_column(Integer)
     turns: Mapped[int | None] = mapped_column(Integer)
@@ -214,3 +215,15 @@ class RouterDecision(Base):
     cost_usd: Mapped[float | None] = mapped_column(Float)
     created_at: Mapped[datetime] = mapped_column(server_default=func.now())
     rewarded_at: Mapped[datetime | None]
+
+
+class Feedback(Base):
+    """Free-text feedback from testers (POST /feedback). owner is the pseudonymous tester id."""
+
+    __tablename__ = "feedback"
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    owner: Mapped[str | None] = mapped_column(String(64), index=True)
+    run_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("runs.id", ondelete="SET NULL"))
+    message: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())

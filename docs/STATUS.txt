@@ -1,0 +1,49 @@
+STATUS - Durable Agent Platform with RL Router
+Updated: 2026-11-23 IST
+
+CURRENT PHASE: 5 (finish) - waiting for the strong arm (Groq daily quota). Code for phases 6, 7, 9 and most of 10 is
+written and unit/integration tested on fixtures; it waits for the eval data.
+
+DONE (train+val eval)
+- cheap: 240/240 graded, 0 errors. mid: 240/240 graded, 0 errors.
+
+RUNNING
+- strong: retry/resume started 22 Nov 22:48 IST (Task Scheduler "dap-eval-strong", pythonw)
+  log data\eval_logs\strong-20261122-224855.log; 87 to do at start.
+  The 23 Nov 15:00 scheduled resume was removed to avoid two strong processes. If this run
+  stops on Groq's daily limit ("infrastructure errors in a row"), start it again later with:
+  uv run python scripts/eval_detached.py strong --name v1 --arms strong --allow-paid --retry-errors
+
+HOW TO RESUME
+- Progress:  Get-Content data\eval_logs\<log> -Tail 5   (PROGRESS / ARM_DONE lines)
+- Is it alive:  Get-CimInstance Win32_Process -Filter "Name='pythonw.exe'" | Where-Object CommandLine -match run_eval
+- If it died or strong hit the daily limit, launch the same command again: finished pairs are
+  skipped, in-flight runs resume, errors are retried.
+- Table: uv run python scripts/run_eval.py --name v1 --summary
+
+RESULTS SO FAR (train+val, v1)
+- cheap  correct: gsm8k 13/80, mbpp 1/80, spider 7/80
+- mid    correct: gsm8k 39/80, mbpp 41/80, spider 42/80
+- strong correct so far: gsm8k 77/80, mbpp 63/80 (incl. errors pending retry), spider not run yet
+- Dry run of run_benchmark on partial data (scratchpad only, nothing frozen): with these prices,
+  strong costs only ~3.6x cheap per task, so for lambda <= 0.3 every router converges to
+  always-strong. Only at lambda = 1.0 does the classifier beat every fixed arm. The README must
+  say this.
+
+VERIFIED 22 Nov: unit, integration, sandbox (25), chaos (1), crash demo PASS, Docker image
+builds, the demo-mode container runs a mid task end to end (answer 395) using 288 MiB.
+
+NEXT (once all three arms have 240 graded tasks)
+1. uv run python scripts/run_benchmark.py      (val stage: Phase 6 + 7 outputs, frozen choices)
+2. Phase 6/7 push blocks, write results into README
+3. Phase 8: run_eval --splits test --final-test for all arms, then
+   run_benchmark --stage test --final-test
+4. Phase 10: docker build check, README final, resume bullets
+
+PRODUCTION BETA v0.1 (started 2026-11-23)
+- Step 1 hosting decision: written (docs/DEPLOY_DECISION.txt). Primary Oracle Always Free A1 VM,
+  fallback Render + Neon. BLOCKED on user: OK to use Oracle (needs card verification), and confirm
+  the beta opens only after the strong eval (incl. test) is done (shared Groq quota).
+- Steps 2-8: not started. Note: an API (routes_runs.py, bearer token), Dockerfile, deploy/start.sh
+  and ci.yml already exist from earlier sessions; the beta builds on them.
+- Push blocks: ..\dap-reviews\PUSH_QUEUE.txt

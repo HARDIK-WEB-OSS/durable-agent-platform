@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from dap.agent.loop import build_runtime
 from dap.backoff import backoff_seconds
 from dap.config import get_settings
+from dap.db.models import JsonDict
 from dap.db.session import make_engine, make_sessionmaker
 from dap.engine import demo
 from dap.engine.leases import reap_expired_leases
@@ -40,6 +41,7 @@ class Worker:
     config: EngineConfig
     rng: random.Random = field(default_factory=random.Random)
     stop: asyncio.Event = field(default_factory=asyncio.Event)
+    run_filter: JsonDict | None = None  # claim only steps of runs whose input contains this
 
     async def run(self) -> None:
         log.info("worker %s started", self.worker_id)
@@ -57,7 +59,9 @@ class Worker:
         async with self.sessionmaker.begin() as session:
             await reap_expired_leases(session, self.retry_delay)
         async with self.sessionmaker.begin() as session:
-            claim = await claim_next_step(session, self.worker_id, self.config.lease_seconds)
+            claim = await claim_next_step(
+                session, self.worker_id, self.config.lease_seconds, self.run_filter
+            )
         if claim is None:
             return False
         log.info(

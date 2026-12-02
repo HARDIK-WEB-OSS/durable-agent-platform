@@ -360,3 +360,16 @@ async def test_graceful_stop_finishes_current_step(sessionmaker: SM) -> None:
     assert not any(s.status == StepStatus.RUNNING for s in steps)
     assert steps[0].status == StepStatus.SUCCEEDED
     assert (await load_run(sessionmaker, run_id)).status == RunStatus.RUNNING
+
+
+async def test_run_filter_claims_only_matching_runs(sessionmaker: SM) -> None:
+    ids = {}
+    for arm in ("cheap", "strong"):
+        spec = demo.chain_spec(1)
+        tagged = StepSpec(spec.kind, {**spec.input, "arm": arm}, spec.max_attempts)
+        ids[arm] = await submit(sessionmaker, tagged)
+    async with sessionmaker.begin() as s:
+        c = await claim_next_step(s, "a", 5, run_filter={"arm": "strong"})
+        assert c is not None and c.run_id == ids["strong"]
+    async with sessionmaker.begin() as s:
+        assert await claim_next_step(s, "b", 5, run_filter={"arm": "strong"}) is None

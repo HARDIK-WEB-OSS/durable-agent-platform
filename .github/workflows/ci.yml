@@ -1,0 +1,111 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  UV_VERSION: "0.13.9"
+  POSTGRES_PASSWORD: ci-only-password
+  POSTGRES_HOST: localhost
+  POSTGRES_PORT: "5432"
+  LITELLM_LOCAL_MODEL_COST_MAP: "True"
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: ${{ env.UV_VERSION }}
+      - run: uv sync --frozen
+      - run: uv run ruff check src tests scripts migrations
+      - run: uv run ruff format --check src tests scripts migrations
+      - run: uv run mypy src
+
+  audit:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: ${{ env.UV_VERSION }}
+      - run: uv export --frozen --no-dev --no-emit-project --format requirements-txt -o req.txt
+      - run: uvx pip-audit==2.10.1 -r req.txt --no-deps --disable-pip --progress-spinner off
+
+  unit:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: ${{ env.UV_VERSION }}
+      - run: uv sync --frozen
+      - run: uv run pytest tests/unit -q
+
+  integration:
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: dap
+          POSTGRES_PASSWORD: ci-only-password
+          POSTGRES_DB: dap
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U dap -d dap"
+          --health-interval 5s --health-timeout 3s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: ${{ env.UV_VERSION }}
+      - run: uv sync --frozen
+      - run: uv run pytest tests/integration -m "integration and not docker" -q
+
+  sandbox:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: ${{ env.UV_VERSION }}
+      - run: uv sync --frozen
+      - run: docker pull python:3.11-slim@sha256:07d4824036af339fa1b6ef769cc99d9c10a141769538b52b3b597c84f7a7b535
+      - run: uv run pytest tests/integration/test_sandbox.py -m docker -q
+
+  chaos:
+    runs-on: ubuntu-24.04
+    needs: integration
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: dap
+          POSTGRES_PASSWORD: ci-only-password
+          POSTGRES_DB: dap
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U dap -d dap"
+          --health-interval 5s --health-timeout 3s --health-retries 10
+    env:
+      PYTHON_EXEC_ENABLED: "false"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: ${{ env.UV_VERSION }}
+      - run: uv sync --frozen
+      - run: uv run pytest tests/chaos -m chaos -q
+
+  image:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t dap:ci .

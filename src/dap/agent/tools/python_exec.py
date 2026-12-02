@@ -16,6 +16,7 @@ it is read, so a print loop cannot fill host memory.
 import ast
 import asyncio
 import contextlib
+import subprocess
 import uuid
 from dataclasses import dataclass
 
@@ -25,6 +26,8 @@ DOCKER_RUN_FAILED = 125  # docker itself failed (daemon down, bad flag), not the
 KILLED = 137  # SIGKILL: memory limit or our timeout
 CHUNK_BYTES = 4096
 CLEANUP_TIMEOUT_S = 15.0  # upper bound on any docker kill/rm/inspect call
+# Windows: no console window for docker calls made from a console-less (pythonw) process
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
 class SandboxUnavailableError(Exception):
@@ -110,6 +113,7 @@ class DockerSandbox:
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
+                creationflags=NO_WINDOW,
             )
         except FileNotFoundError as exc:
             raise SandboxUnavailableError(f"docker executable {self.docker!r} not found") from exc
@@ -172,6 +176,7 @@ class DockerSandbox:
                 *args,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
+                creationflags=NO_WINDOW,
             )
         except FileNotFoundError as exc:
             raise SandboxUnavailableError(f"docker executable {self.docker!r} not found") from exc

@@ -7,10 +7,17 @@ requires-python = ">=3.11,<3.12"
 dependencies = [
     "alembic>=1.20.1",
     "asyncpg>=0.32.0",
+    "fastapi>=0.165.0",
     "httpx>=0.28.1",
+    "joblib>=1.6.0",
     "litellm>=1.110.0",
+    "matplotlib>=3.11.2",
+    "numpy>=2.4.6",
+    "prometheus-client>=0.26.0",
     "pydantic-settings>=2.16.3",
+    "scikit-learn>=1.9.1",
     "sqlalchemy[asyncio]>=2.1.9",
+    "uvicorn[standard]>=0.54.0",
 ]
 
 [dependency-groups]
@@ -45,6 +52,10 @@ strict = true
 plugins = ["pydantic.mypy"]
 mypy_path = "src"
 packages = ["dap"]
+
+[[tool.mypy.overrides]]
+module = ["sklearn.*", "joblib.*"]
+ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

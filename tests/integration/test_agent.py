@@ -14,20 +14,21 @@ import pytest
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
-from dap.agent.loop import AgentLimits, AgentRuntime, submit_agent_run
+from dap.agent.loop import ROUTE_KIND, AgentLimits, AgentRuntime, submit_agent_run
 from dap.agent.memory import ACT_KIND, THINK_KIND
 from dap.agent.tools import ToolBox
 from dap.agent.tools.base import Tool, ToolError
 from dap.agent.tools.calculator import CalculatorTool
 from dap.agent.tools.search_docs import Chunk, SearchDocsTool, split_paragraphs, upsert_chunks
 from dap.db import repo
-from dap.db.models import Event, IdempotencyKey, JsonDict, Run, Step
+from dap.db.models import Event, IdempotencyKey, JsonDict, RouterDecision, Run, Step
 from dap.engine.effects import record_once
 from dap.engine.queue import Claim, claim_next_step
 from dap.engine.runner import EngineConfig, StepContext
 from dap.engine.worker import Worker
 from dap.llm.client import LLMClient, ModelConfig
 from dap.llm.embeddings import EMBEDDING_DIM
+from dap.router.policy import AUTO_ARM, Decision
 from dap.states import RunStatus, StepStatus
 
 pytestmark = pytest.mark.integration
@@ -455,3 +456,42 @@ def test_split_paragraphs_packs_and_cuts() -> None:
         "c" * 120,
         "c" * 60,
     ]
+
+
+@dataclass
+class CountingRouter:
+    name: str = "counting"
+    calls: int = 0
+
+    async def decide(self, task: str, run_input: JsonDict) -> Decision:
+        self.calls += 1
+        return Decision("mid", 0.5, self.name, {"family": run_input.get("family")})
+
+
+async def test_auto_run_is_routed_once_and_the_decision_is_logged(sessionmaker: SM) -> None:
+    llm = ScriptedLLM([action("final_answer", "42")])
+    router = CountingRouter()
+    rt = AgentRuntime(llm.client(), {"mid": MID}, FixedTools(), AgentLimits(), router)
+    async with sessionmaker.begin() as s:
+        run = await submit_agent_run(s, "What is 6 * 7?", AUTO_ARM, tags={"family": "gsm8k"})
+    done = await drive(sessionmaker, rt, run.id)
+    assert done.status == RunStatus.SUCCEEDED
+    assert done.result == {"answer": "42", "turns": 1, "arm": "mid"}
+    assert [s.kind for s in await steps_of(sessionmaker, run.id)] == [ROUTE_KIND, THINK_KIND]
+    async with sessionmaker() as s:
+        rows = (
+            await s.scalars(select(RouterDecision).where(RouterDecision.run_id == run.id))
+        ).all()
+    assert [(r.policy, r.arm, r.propensity, r.context) for r in rows] == [
+        ("counting", "mid", 0.5, {"family": "gsm8k"})
+    ]
+    assert router.calls == 1
+
+
+async def test_auto_run_without_a_router_fails_permanently(sessionmaker: SM) -> None:
+    rt = runtime(ScriptedLLM([]))
+    async with sessionmaker.begin() as s:
+        run = await submit_agent_run(s, "x", AUTO_ARM)
+    done = await drive(sessionmaker, rt, run.id)
+    assert done.status == RunStatus.FAILED
+    assert "router policy" in (done.error or "")

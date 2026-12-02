@@ -1,3 +1,23 @@
+# Local stack. Postgres alone: docker compose up -d
+# Full stack (API + worker): docker compose --profile app up -d --build
+# The containers reach Ollama on the host. python_exec is off inside containers: running
+# sandboxes from a container would need the host's Docker socket, which we do not mount.
+x-app: &app
+  build: .
+  env_file: .env
+  environment:
+    POSTGRES_HOST: postgres
+    POSTGRES_PORT: "5432"
+    OLLAMA_API_BASE: http://host.docker.internal:11434
+    PYTHON_EXEC_ENABLED: "false"
+    SQL_DATA_DIR: /app/data/sql
+  volumes:
+    - ./data/sql:/app/data/sql:ro
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
+  profiles: ["app"]
+  restart: unless-stopped
+
 services:
   postgres:
     image: pgvector/pgvector:pg16
@@ -15,6 +35,34 @@ services:
       timeout: 3s
       retries: 10
     restart: unless-stopped
+
+  migrate:
+    <<: *app
+    command: ["alembic", "upgrade", "head"]
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  api:
+    <<: *app
+    ports:
+      - "8000:8000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  worker:
+    <<: *app
+    command: ["python", "-m", "dap.engine.worker"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
 
 volumes:
   pgdata:
