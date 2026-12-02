@@ -1,19 +1,59 @@
 # Durable Agent Platform with RL Router
 
+[![ci](https://github.com/HARDIK-WEB-OSS/durable-agent-platform/actions/workflows/ci.yml/badge.svg)](https://github.com/HARDIK-WEB-OSS/durable-agent-platform/actions/workflows/ci.yml)
+![python](https://img.shields.io/badge/python-3.11-3776AB?logo=python&logoColor=white)
+![fastapi](https://img.shields.io/badge/FastAPI-async-009688?logo=fastapi&logoColor=white)
+![postgres](https://img.shields.io/badge/Postgres_16-pgvector-4169E1?logo=postgresql&logoColor=white)
+![docker](https://img.shields.io/badge/Docker-sandboxed_tools-2496ED?logo=docker&logoColor=white)
+
 Runs AI agents on long multi-step jobs, survives worker crashes without losing progress or
 repeating side effects, and routes each task to the cheapest LLM that can do it well, using a
 logistic-regression classifier and contextual bandits trained on graded runs. Every claim below
-comes with a benchmark number, including the places where the router loses.
+comes with a benchmark number or a test that proves it.
+
+**Live beta:** `https://<your-service>.onrender.com` (invite only: `/docs` for the API,
+`/privacy`, `/terms`).
+
+## Highlights
+
+| | |
+|---|---|
+| **Crash-safe execution** | 25 worker processes killed mid-run in the chaos test: every run finishes, 0 duplicated database effects |
+| **Exactly-once effects** | database effects commit with their idempotency key in one transaction; LLM and tool results are recorded once and reused on retry |
+| **Graded benchmark** | 240 train+val tasks (GSM8K, MBPP, Spider) per model, graded by code, never by an LLM |
+| **Learned routing** | logistic-regression cascade and LinUCB / Thompson / epsilon-greedy bandits, with replay, IPS and doubly robust offline evaluation |
+| **Sandboxed tools** | Python runs in a throwaway Docker container with no network, read-only filesystem and memory/CPU/process limits |
+| **Production beta** | per-tester tokens, daily quotas, security headers, privacy and terms pages, feedback endpoint, CI with 7 jobs |
+
+## Results (train + val, 80 tasks per dataset)
 
 <!-- RESULTS:START -->
-Results are pending: the train+val evaluation is still running.
+| Model | GSM8K (maths) | MBPP (code) | Spider (SQL) | List price per task |
+|---|---|---|---|---|
+| `cheap` qwen2.5 1.5B, local | 16.2% | 1.2% | 8.8% | $0 (modeled $0.00003-0.00006) |
+| `mid` qwen2.5 3B, local | 48.8% | 51.2% | 52.5% | $0 (modeled $0.00005-0.00006) |
+| `strong` gpt-oss-120b, Groq | 96.2% | 85.0% | pending | $0.00017 (free tier: paid $0) |
+
+```mermaid
+xychart-beta
+    title "Accuracy by model (train + val)"
+    x-axis ["GSM8K cheap", "GSM8K mid", "GSM8K strong", "MBPP cheap", "MBPP mid", "MBPP strong", "Spider cheap", "Spider mid"]
+    y-axis "accuracy %" 0 --> 100
+    bar [16.2, 48.8, 96.2, 1.2, 51.2, 85.0, 8.8, 52.5]
+```
+
+The strong model's Spider run and the router benchmark (classifier and bandits against the
+fixed-model baselines, then the locked test split) are still running on Groq's free daily
+quota. An early look at partial data: the strong model costs only ~3.6x the cheap one per task,
+so at a low cost weight (lambda <= 0.3) every router learns "always use strong"; routing pays
+off only when cost is weighted heavily (lambda = 1.0). This section will show the final numbers.
 <!-- RESULTS:END -->
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    client([client]) -->|POST /runs| api[FastAPI]
+    client([client]) -->|POST /runs + bearer token| api[FastAPI]
     api -->|insert run + first step| pg[(Postgres + pgvector)]
     subgraph workers[worker processes]
         w1[worker] --- w2[worker]
@@ -31,6 +71,56 @@ LOCKED`, hold a lease they renew by heartbeat, and commit results fenced by
 `(worker, attempt)`, so a worker that lost its lease cannot overwrite the result of the worker
 that took over. An agent run is `agent.route` (only for arm `auto`) -> `agent.think` ->
 `agent.act` -> `agent.think` ... with one LLM call or one tool call per step.
+
+### What happens when a worker dies
+
+```mermaid
+sequenceDiagram
+    participant A as worker A
+    participant DB as Postgres
+    participant B as worker B
+    A->>DB: claim step 5 (SKIP LOCKED, lease 30 s, attempt 1)
+    A->>A: call LLM / tool
+    Note over A: killed (process.kill)
+    Note over DB: lease expires, no heartbeat
+    B->>DB: claim step 5 again (attempt 2)
+    B->>DB: stored result for this idempotency key?
+    DB-->>B: yes: reuse it, no second side effect
+    B->>DB: commit result, fenced by (worker B, attempt 2)
+    A--xDB: a late commit from attempt 1 is rejected
+```
+
+### Run and step states
+
+Allowed transitions are enforced twice: in code and by database triggers.
+
+```mermaid
+stateDiagram-v2
+    [*] --> pending
+    pending --> running: worker claims a step
+    running --> succeeded: final answer
+    running --> failed: step dead-lettered, budget, turn or time limit
+    pending --> cancelled: POST /runs/{id}/cancel
+    running --> cancelled: POST /runs/{id}/cancel
+    succeeded --> [*]
+    failed --> [*]
+    cancelled --> [*]
+```
+
+### How a task picks a model
+
+```mermaid
+flowchart TD
+    t[task text] --> f[features: family, length, keywords,<br/>embedding reduced with PCA]
+    f --> p{policy}
+    p -->|classifier| c1{"P(cheap passes) >= t_cheap?"}
+    c1 -->|yes| cheap[cheap]
+    c1 -->|no| c2{"P(mid passes) >= t_mid?"}
+    c2 -->|yes| mid[mid]
+    c2 -->|no| strong[strong]
+    p -->|LinUCB / Thompson / epsilon-greedy| b[score each arm, pick best,<br/>log propensity]
+    b --> cheap & mid & strong
+```
 
 ## Durability guarantees
 
@@ -135,7 +225,7 @@ N x `LLM_HOSTED_RPM`. Set it to the provider's limit divided by the number of wo
 are not limited because Ollama already runs one request at a time. If the provider still answers
 with HTTP 429, the call is retried with backoff.
 
-### Smoke test (Phase 3 acceptance)
+### Smoke test
 
 ```powershell
 uv run python scripts/llm_smoke.py               # local arms only, spends nothing
@@ -169,7 +259,7 @@ retried on another worker sees exactly the history committed before it.
 
 An LLM call or tool run repeats only if the worker dies in the gap between the call returning
 and its result committing. While an external call runs, no DB connection or transaction is
-held (review F02). Every real LLM call is logged as an `llm.call` event, including one that a
+held. Every real LLM call is logged as an `llm.call` event, including one that a
 crash forces us to repeat, so cost totals stay honest.
 
 ### Limits
@@ -353,9 +443,9 @@ and a family rule (each family's best arm by mean reward on train).
   policy that saw one arm per task. They are checked against the true value on 200 simulated
   uniform-random logs; the DR reward model is fit on train-task logs only.
 
-**Protocol.** Everything is fit on train and chosen on val, then frozen in
-`docs/results/frozen_v1.json` before the test split is touched. The test split was evaluated
-exactly once (Phase 8).
+**Protocol.** Everything is fit on train and chosen on val, then frozen
+(`frozen_v1.json`) before the test split is touched. The test split is evaluated
+exactly once, after that freeze.
 
 **At runtime.** Submit a run with `"arm": "auto"` and set `ROUTER_POLICY` (cheap, mid, strong,
 uniform, classifier or linucb). One durable `agent.route` step makes the decision. The decision
@@ -391,5 +481,12 @@ token set the API is open, for local development only: `APP_ENV=production` refu
 without tester tokens, daily run caps (`RUNS_PER_TESTER_PER_DAY`, `RUNS_PER_DAY_TOTAL`, HTTP
 429 when used up) and a real database password. Metrics are read from the database at scrape
 time, so they are consistent across worker processes. Logs carry run ids and status codes, not
-task text, model output or client IPs (the access log is off). Tester guide:
-`docs/USER_GUIDE.txt`; operating the beta: `docs/DEPLOY.txt`.
+task text, model output or client IPs (the access log is off).
+
+## Deploy
+
+The image runs the API and one worker in a single process (`EMBEDDED_WORKER=true`), which
+fits a 512 MB free instance (328 MB peak measured). The live beta runs on Render (Docker web
+service, health check `/health`) with Neon Postgres (`POSTGRES_SSL=true`) and the strong arm
+only (`LOCAL_ARMS_ENABLED=false`, `PYTHON_EXEC_ENABLED=false`). Every setting is listed in
+`.env.example`; `deploy/start.sh` applies the migrations on startup.

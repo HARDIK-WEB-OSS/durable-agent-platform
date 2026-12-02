@@ -66,7 +66,7 @@ WHAT THE DEMO IS
       The eval/benchmark uses the same quota: finish the strong eval before opening the beta.
       Render sets PORT itself; start.sh uses it.
    e. Create the service and wait for the first deploy. The log should show the alembic
-      migrations (first deploy: up to 0006), then "Uvicorn running on http://0.0.0.0:<port>".
+      migrations (first deploy: up to 0007), then "Uvicorn running on http://0.0.0.0:<port>".
 
 4. SMOKE TEST (PowerShell; replace the URL and token)
    $u = "https://<service>.onrender.com"
@@ -88,7 +88,7 @@ WHAT THE DEMO IS
    reports out-of-memory restarts, set EMBEDDED_WORKER=false on the web service and add a
    Background Worker service from the same repo (Docker command "python -m dap.engine.worker",
    same environment; Background Workers are paid on Render), or move to a host with more free
-   memory. Write down which one you used in docs/DECISIONS.txt.
+   memory.
 
 6. AFTER DEPLOYING
    Put the URL in the README "Hosted demo" line. Do not put any token anywhere public.
@@ -106,13 +106,13 @@ WHAT THE DEMO IS
    Neon free keeps point-in-time history for a short window (see Neon's plan page) - not a
    backup you control. Take your own weekly dump from your PC (needs the Postgres 16 client;
    the pgvector image has it, so no install is needed):
-     docker run --rm -e PGPASSWORD=<neon password> -v ${PWD}ackups:/b pgvector/pgvector:pg16 `
+     docker run --rm -e PGPASSWORD=<neon password> -v ${PWD}/backups:/b pgvector/pgvector:pg16 `
        pg_dump "host=<neon host> dbname=<db> user=<user> sslmode=require" -Fc -f /b/dap-<date>.dump
    Restore into an EMPTY database (for example a new Neon branch), then point the service at it:
-     docker run --rm -e PGPASSWORD=<pw> -v ${PWD}ackups:/b pgvector/pgvector:pg16 `
+     docker run --rm -e PGPASSWORD=<pw> -v ${PWD}/backups:/b pgvector/pgvector:pg16 `
        pg_restore --no-owner -d "host=<host> dbname=<db> user=<user> sslmode=require" /b/dap-<date>.dump
    backups\ is git-ignored. Delete dumps older than the beta's retention (PRIVACY: 90 days
-   after the beta ends). Tested locally on 2026-12-02 (see docs/LAUNCH_CHECK.txt).
+   after the beta ends). Tested locally on 2026-12-02.
 
 9. OPERATING THE BETA (run from your PC with the Neon settings in a local env file)
    Weekly numbers (counts only):  uv run python scripts/report_usage.py --weeks 8

@@ -44,3 +44,9 @@ Thumbs.db
 # database dumps (personal data)
 backups/
 *.dump
+
+# Internal working notes (kept locally, not published)
+docs/DECISIONS.txt
+docs/DEPLOY_DECISION.txt
+docs/LAUNCH_CHECK.txt
+docs/STATUS.txt
