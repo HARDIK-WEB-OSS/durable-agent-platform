@@ -23,10 +23,26 @@ os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
 os.environ.setdefault("LITELLM_MODE", "PRODUCTION")  # test modules import litellm directly
 
 
+# Reset to code defaults so a developer's .env (which may hold the production tokens, caps and
+# feature switches) cannot change what the tests check. Database settings still come from it.
+ENV_INDEPENDENT = (
+    "app_env",
+    "api_token",
+    "api_tokens",
+    "runs_per_tester_per_day",
+    "runs_per_day_total",
+    "local_arms_enabled",
+    "python_exec_enabled",
+    "embedded_worker",
+    "router_policy",
+)
+
+
 @pytest.fixture(scope="session")
 def settings() -> Settings:
     base = get_settings()
-    return base.model_copy(update={"postgres_db": f"{base.postgres_db}_test"})
+    defaults = {name: Settings.model_fields[name].get_default() for name in ENV_INDEPENDENT}
+    return base.model_copy(update={**defaults, "postgres_db": f"{base.postgres_db}_test"})
 
 
 async def ensure_database(settings: Settings) -> None:

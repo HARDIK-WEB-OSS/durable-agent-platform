@@ -202,7 +202,7 @@ async def test_hung_call_is_cut_by_overall_timeout(monkeypatch: pytest.MonkeyPat
         with pytest.raises(LLMCallError) as info:
             await client.complete(HOSTED, ASK)
     assert info.value.error_type == "TimeoutError"
-    assert 0.2 <= info.value.wall_s < 1.0
+    assert 0.15 <= info.value.wall_s < 1.0  # 0.2 s timeout; Windows timers can fire early
 
 
 async def test_hosted_call_is_priced_from_litellm_table(fake_litellm: FakeFactory) -> None:

@@ -6,22 +6,32 @@
 ![postgres](https://img.shields.io/badge/Postgres_16-pgvector-4169E1?logo=postgresql&logoColor=white)
 ![docker](https://img.shields.io/badge/Docker-sandboxed_tools-2496ED?logo=docker&logoColor=white)
 
-Runs AI agents on long multi-step jobs, survives worker crashes without losing progress or
-repeating side effects, and routes each task to the cheapest LLM that can do it well, using a
-logistic-regression classifier and contextual bandits trained on graded runs. Every claim below
-comes with a benchmark number or a test that proves it.
+Runs AI agents on long multi-step jobs and survives worker crashes without losing progress or
+duplicating database effects. A router (logistic-regression classifier and contextual bandits) is
+built to send each task to the cheapest LLM that can do it well; its benchmark is not finished.
 
 **Live beta:** `https://<your-service>.onrender.com` (invite only: `/docs` for the API,
 `/privacy`, `/terms`).
+
+## Status
+
+| Part | Status |
+|---|---|
+| Durable engine, agent, tools, API, per-tester tokens, daily caps | built and tested |
+| Model benchmark (train + val) | `cheap` and `mid` complete; `strong` complete except Spider |
+| Router (classifier and bandits) | code built and unit-tested; not trained on the full results and not benchmarked |
+| Final benchmark on the locked test split | not run |
+| Live beta | `strong` model and `calculator` only: no router, `python_exec`, `sql_query` or `search_docs` |
+| Web UI | not built; testers use `/docs` |
 
 ## Highlights
 
 | | |
 |---|---|
 | **Crash-safe execution** | 25 worker processes killed mid-run in the chaos test: every run finishes, 0 duplicated database effects |
-| **Exactly-once effects** | database effects commit with their idempotency key in one transaction; LLM and tool results are recorded once and reused on retry |
+| **Exactly-once database effects** | database effects commit with their idempotency key in one transaction. LLM calls and tool runs are at-least-once, recorded once |
 | **Graded benchmark** | 240 train+val tasks (GSM8K, MBPP, Spider) per model, graded by code, never by an LLM |
-| **Learned routing** | logistic-regression cascade and LinUCB / Thompson / epsilon-greedy bandits, with replay, IPS and doubly robust offline evaluation |
+| **Router code** (benchmark pending) | logistic-regression cascade and LinUCB / Thompson / epsilon-greedy bandits, with replay, IPS and doubly robust offline evaluation |
 | **Sandboxed tools** | Python runs in a throwaway Docker container with no network, read-only filesystem and memory/CPU/process limits |
 | **Production beta** | per-tester tokens, daily quotas, security headers, privacy and terms pages, feedback endpoint, CI with 7 jobs |
 
@@ -43,8 +53,8 @@ xychart-beta
 ```
 
 The strong model's Spider run and the router benchmark (classifier and bandits against the
-fixed-model baselines, then the locked test split) are still running on Groq's free daily
-quota. An early look at partial data: the strong model costs only ~3.6x the cheap one per task,
+fixed-model baselines, then the locked test split) are not finished; they are limited by Groq's
+free daily quota. An early look at partial data: the strong model costs only ~3.6x the cheap one per task,
 so at a low cost weight (lambda <= 0.3) every router learns "always use strong"; routing pays
 off only when cost is weighted heavily (lambda = 1.0). This section will show the final numbers.
 <!-- RESULTS:END -->
@@ -490,3 +500,32 @@ fits a 512 MB free instance (328 MB peak measured). The live beta runs on Render
 service, health check `/health`) with Neon Postgres (`POSTGRES_SSL=true`) and the strong arm
 only (`LOCAL_ARMS_ENABLED=false`, `PYTHON_EXEC_ENABLED=false`). Every setting is listed in
 `.env.example`; `deploy/start.sh` applies the migrations on startup.
+
+After a deploy, check it with a tester token (at most 10 LLM requests; `--caps` also uses up that
+tester's runs for the day to confirm the HTTP 429):
+
+```powershell
+$env:BASE_URL = "https://<your-service>.onrender.com"; $env:TESTER_TOKEN = "<tester token>"
+uv run python scripts/smoke_prod.py
+```
+
+## Data and licenses
+
+The MIT license covers the code in this repository only, not the benchmark datasets. No dataset
+text is committed: `src/dap/evals/tasks/split_v1.json` holds task ids, split names, source URLs
+and SHA-256 hashes. The datasets you download stay under their original licenses:
+
+- **GSM8K**: Cobbe et al. 2021, *Training Verifiers to Solve Math Word Problems*.
+  [Source](https://github.com/openai/grade-school-math), MIT.
+- **MBPP** (sanitized): Austin et al. 2021, *Program Synthesis with Large Language Models*.
+  [Source](https://github.com/google-research/google-research/tree/master/mbpp),
+  [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+- **Spider 1.0**: Yu et al. 2018, *Spider: A Large-Scale Human-Labeled Dataset for Complex and
+  Cross-Domain Semantic Parsing and Text-to-SQL Task*.
+  [Source](https://yale-lily.github.io/spider),
+  [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). If you share adapted Spider
+  data, share it under the same license.
+
+## License
+
+MIT, see [LICENSE](LICENSE). Copyright (c) 2026 Hardik Agarwal.
