@@ -8,7 +8,7 @@ from fastapi.responses import PlainTextResponse
 
 pages = APIRouter()
 
-PRIVACY_UPDATED = "2026-12-02"
+PRIVACY_UPDATED = "2026-12-18"
 
 ABOUT = """Durable Agent Platform - invited beta (v0.1)
 
@@ -45,9 +45,14 @@ not log your IP address; the hosting provider's network logs may contain it unde
 provider's own policy.
 
 WHO ELSE SEES IT
-- Your task text and the agent's intermediate messages are sent to the AI model provider (Groq,
-  model gpt-oss-120b) to produce the answer. Groq processes them under its own terms and
-  privacy policy (https://groq.com/privacy-policy).
+- Your task text and the agent's intermediate messages are sent to an AI model provider to
+  produce the answer. Which one depends on the "arm" you choose for the run:
+  - "strong": Groq (model gpt-oss-120b), under its own terms and privacy policy
+    (https://groq.com/privacy-policy).
+  - "mid", when it is offered: Google (Gemini API), under its own terms
+    (https://ai.google.dev/gemini-api/terms) and privacy policy
+    (https://policies.google.com/privacy). On Google's free tier, Google may use this text to
+    improve its products, and human reviewers may read it.
 - Other testers cannot see your runs. The developer can see all runs to fix problems and to
   count usage. Weekly usage numbers are counts only, with no task text and no tester ids.
 - Nothing is sold or shared for advertising.
