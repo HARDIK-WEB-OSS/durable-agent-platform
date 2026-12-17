@@ -17,6 +17,16 @@ class RunCreate(BaseModel):
     max_turns: int | None = Field(default=None, ge=1, le=50)
 
 
+class ArmOut(BaseModel):
+    name: str
+    model: str | None  # None for "auto": the router picks
+
+
+class Options(BaseModel):
+    arms: list[ArmOut]
+    runs_per_day: int | None  # this caller's daily cap; None = no personal cap
+
+
 class RunOut(BaseModel):
     id: uuid.UUID
     status: str

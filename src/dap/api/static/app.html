@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Durable Agent Platform</title>
+<meta name="description" content="Give an AI agent a task and watch every step get saved as it happens.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M8 0v16' stroke='%230e3b43' stroke-width='3'/%3E%3Ccircle cx='8' cy='8' r='5' fill='%23f2b705' stroke='%230e3b43' stroke-width='2'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/static/app.css">
+<script src="/static/app.js" defer></script>
+</head>
+<body>
+<header class="top">
+  <p class="name">Durable Agent Platform</p>
+  <nav aria-label="About this beta">
+    <a href="/about">About</a>
+    <a href="/docs">API</a>
+    <a href="/privacy">Privacy</a>
+    <a href="/terms">Terms</a>
+  </nav>
+</header>
+
+<main>
+  <section class="ask" aria-labelledby="headline">
+    <h1 id="headline">Give the agent a task. Every step is saved as it happens.</h1>
+    <p class="lede">If the server restarts halfway, the agent carries on from the last saved step.
+      Refresh this page during a run to see it pick up where it was.</p>
+    <noscript><p class="problem">This page needs JavaScript. You can still use the <a href="/docs">API</a>.</p></noscript>
+
+    <form id="token-form" hidden>
+      <label for="token">Tester token</label>
+      <input id="token" type="password" autocomplete="off" spellcheck="false" required aria-describedby="token-help">
+      <p class="help" id="token-help">This beta is invite only. Your token stays in this browser tab and is forgotten when you close it.</p>
+      <button type="submit">Use this token</button>
+    </form>
+
+    <form id="task-form" hidden>
+      <label for="task">Task</label>
+      <textarea id="task" rows="4" maxlength="20000" required placeholder="A shop sells 3 pens for $2. How much do 45 pens cost?"></textarea>
+      <fieldset>
+        <legend>Model</legend>
+        <div id="models"></div>
+      </fieldset>
+      <button type="submit" id="start">Start run</button>
+      <p class="help" id="limit"></p>
+      <button type="button" class="quiet" id="forget" hidden>Forget my token</button>
+    </form>
+
+    <p class="problem" id="problem" role="alert" hidden></p>
+    <p class="notice">Answers come from an AI model and can be wrong. They are NOT financial, legal, medical
+      or other professional advice. Don't enter personal or confidential information.</p>
+  </section>
+
+  <section class="run" aria-labelledby="run-title">
+    <div class="run-head">
+      <h2 id="run-title">A finished run</h2>
+      <button type="button" class="quiet" id="cancel" hidden>Cancel run</button>
+    </div>
+    <p class="task-text" id="run-task"></p>
+    <p class="status" id="status" role="status"></p>
+    <div class="answer" id="answer" hidden>
+      <h3 id="answer-title">Answer</h3>
+      <p id="answer-text"></p>
+    </div>
+    <ol class="track" id="track" aria-label="Saved steps"></ol>
+    <form id="feedback-form" hidden>
+      <label for="feedback">What worked, or didn't?</label>
+      <textarea id="feedback" rows="2" maxlength="4000" required></textarea>
+      <button type="submit" class="quiet">Send feedback</button>
+      <p class="help" id="feedback-note" role="status"></p>
+    </form>
+  </section>
+</main>
+</body>
+</html>

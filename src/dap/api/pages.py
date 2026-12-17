@@ -1,10 +1,12 @@
-"""Plain-text pages every tester can read without a token: about, privacy, terms.
+"""Public pages, no token needed: the web page at /, and about, privacy and terms as plain text.
 
 Kept in code (not docs/) so the deployed image serves exactly the text of the deployed version.
 """
 
+from pathlib import Path
+
 from fastapi import APIRouter
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import FileResponse, PlainTextResponse
 
 pages = APIRouter()
 
@@ -22,6 +24,7 @@ IMPORTANT
 - This is a beta: it may be slow, go down, or be reset.
 
 START HERE
+- Web page:           /       (paste your tester token, then type a task)
 - Interactive docs:   /docs   (click "Authorize" and paste your tester token)
 - Privacy:            /privacy
 - Terms:              /terms
@@ -85,7 +88,32 @@ TERMS = """Terms of use - Durable Agent Platform beta
 """
 
 
-@pages.get("/", response_class=PlainTextResponse, include_in_schema=False)
+STATIC = Path(__file__).parent / "static"
+# Only this site's own script and stylesheet may run, and the page may only call this API.
+PAGE_HEADERS = {
+    "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; "
+    "img-src data:; connect-src 'self'; base-uri 'none'; form-action 'none'; "
+    "frame-ancestors 'none'",
+    "Cache-Control": "no-cache",
+}
+
+
+@pages.get("/", response_class=FileResponse, include_in_schema=False)
+async def web_page() -> FileResponse:
+    return FileResponse(STATIC / "app.html", media_type="text/html", headers=PAGE_HEADERS)
+
+
+@pages.get("/static/app.css", response_class=FileResponse, include_in_schema=False)
+async def stylesheet() -> FileResponse:
+    return FileResponse(STATIC / "app.css", media_type="text/css", headers=PAGE_HEADERS)
+
+
+@pages.get("/static/app.js", response_class=FileResponse, include_in_schema=False)
+async def script() -> FileResponse:
+    return FileResponse(STATIC / "app.js", media_type="text/javascript", headers=PAGE_HEADERS)
+
+
+@pages.get("/about", response_class=PlainTextResponse)
 async def about() -> str:
     return ABOUT
 

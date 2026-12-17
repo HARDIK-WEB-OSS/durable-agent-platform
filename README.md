@@ -10,8 +10,8 @@ Runs AI agents on long multi-step jobs and survives worker crashes without losin
 duplicating database effects. A router (logistic-regression classifier and contextual bandits) is
 built to send each task to the cheapest LLM that can do it well; its benchmark is not finished.
 
-**Live beta:** `https://<your-service>.onrender.com` (invite only: `/docs` for the API,
-`/privacy`, `/terms`).
+**Live beta:** https://durable-agent-platform.onrender.com (invite only: runs need a tester
+token; `/docs` for the API, `/privacy`, `/terms`).
 
 ## Status
 
@@ -21,8 +21,8 @@ built to send each task to the cheapest LLM that can do it well; its benchmark i
 | Model benchmark (train + val) | `cheap` and `mid` complete; `strong` complete except Spider |
 | Router (classifier and bandits) | code built and unit-tested; not trained on the full results and not benchmarked |
 | Final benchmark on the locked test split | not run |
-| Live beta | `strong` model and `calculator` only: no router, `python_exec`, `sql_query` or `search_docs` |
-| Web UI | not built; testers use `/docs` |
+| Live beta | `mid` (Gemini) and `strong` (Groq) models, `calculator` only: no router, `python_exec`, `sql_query` or `search_docs` |
+| Web UI | one page at `/`: start a run and watch its saved steps |
 
 ## Highlights
 
@@ -481,7 +481,9 @@ uv run python scripts/run_benchmark.py --stage test --final-test   # test stage:
 | GET | `/runs/{id}/events` | the run's append-only event log |
 | POST | `/runs/{id}/cancel` | pending/running -> cancelled; a step already running finishes, nothing new is claimed |
 | POST | `/feedback` | `{"message", "run_id"?}`: tester feedback, stored with the tester id |
-| GET | `/`, `/privacy`, `/terms` | plain-text about page ("not advice" notice), privacy notice, terms (public) |
+| GET | `/options` | the models this token can use and its daily run cap; does not use up a run |
+| GET | `/` | web page: start a run, watch its steps, cancel it, send feedback (public; runs need a token) |
+| GET | `/about`, `/privacy`, `/terms` | plain-text about page ("not advice" notice), privacy notice, terms (public) |
 | GET | `/health` | database check |
 | GET | `/metrics` | Prometheus: `dap_runs{status}`, `dap_step_retries_total`, `dap_llm_calls_total{arm}`, `dap_llm_cost_usd_total{arm,basis}`, `dap_router_decisions_total{policy,arm}` |
 
@@ -497,9 +499,9 @@ task text, model output or client IPs (the access log is off).
 
 The image runs the API and one worker in a single process (`EMBEDDED_WORKER=true`), which
 fits a 512 MB free instance (328 MB peak measured). The live beta runs on Render (Docker web
-service, health check `/health`) with Neon Postgres (`POSTGRES_SSL=true`) and the strong arm
-only (`LOCAL_ARMS_ENABLED=false`, `PYTHON_EXEC_ENABLED=false`). Every setting is listed in
-`.env.example`; `deploy/start.sh` applies the migrations on startup.
+service, health check `/health`) with Neon Postgres (`POSTGRES_SSL=true`) and the hosted
+mid and strong arms (`LOCAL_ARMS_ENABLED=false`, `PYTHON_EXEC_ENABLED=false`). Every setting is
+listed in `.env.example`; `deploy/start.sh` applies the migrations on startup.
 
 After a deploy, check it with a tester token (at most 10 LLM requests; `--caps` also uses up that
 tester's runs for the day to confirm the HTTP 429):

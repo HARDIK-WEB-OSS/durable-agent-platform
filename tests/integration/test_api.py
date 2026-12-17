@@ -236,16 +236,30 @@ async def test_feedback_is_stored_with_tester_id(settings: Settings, sessionmake
     assert [(f.owner, f.message) for f in rows] == [("t01", "nice")]
 
 
+async def test_options_need_a_token_and_list_the_arms(settings: Settings, sessionmaker: SM) -> None:
+    capped = beta(settings, runs_per_tester_per_day=5)
+    async with client_for(capped, sessionmaker) as c:
+        assert (await c.get("/options")).status_code == 401
+        mine = (await c.get("/options", headers=T1)).json()
+        assert mine["runs_per_day"] == 5
+        assert {"name": "mid", "model": settings.mid_model} in mine["arms"]
+        assert (await c.get("/options", headers=OP)).json()["runs_per_day"] is None
+
+
 async def test_public_pages_and_security_headers(settings: Settings, sessionmaker: SM) -> None:
     prod_like = beta(settings, app_env="dev")
     async with client_for(prod_like, sessionmaker) as c:
-        for path in ("/", "/privacy", "/terms", "/health"):
+        for path in ("/", "/about", "/static/app.js", "/static/app.css", "/privacy", "/terms"):
             r = await c.get(path)
             assert r.status_code == 200, path
             assert r.headers["X-Content-Type-Options"] == "nosniff"
             assert r.headers["X-Frame-Options"] == "DENY"
         assert "Not advice." in (await c.get("/terms")).text
-        assert "NOT financial, legal, medical" in (await c.get("/")).text
+        assert "NOT financial, legal, medical" in (await c.get("/about")).text
+        page = await c.get("/")
+        assert page.headers["Content-Type"].startswith("text/html")
+        assert "script-src 'self'" in page.headers["Content-Security-Policy"]
+        assert "NOT financial, legal, medical" in page.text
         runs = await c.post("/runs", json={"task": "x", "arm": "mid"}, headers=T1)
         assert runs.headers["Cache-Control"] == "no-store"
         assert "Strict-Transport-Security" not in runs.headers

@@ -9,7 +9,16 @@ from sqlalchemy.sql.expression import ColumnClause
 from dap.agent.loop import submit_agent_run
 from dap.agent.tools import UnknownToolError
 from dap.api.auth import Caller, CallerDep
-from dap.api.schemas import EventOut, FeedbackCreate, FeedbackOut, Health, RunCreate, RunOut
+from dap.api.schemas import (
+    ArmOut,
+    EventOut,
+    FeedbackCreate,
+    FeedbackOut,
+    Health,
+    Options,
+    RunCreate,
+    RunOut,
+)
 from dap.config import Settings
 from dap.db import repo
 from dap.db.models import Event, Feedback, Run, Step
@@ -113,6 +122,16 @@ def check_arm(request: Request, body: RunCreate) -> None:
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_CONTENT, f"max_turns must be at most {limit}"
         )
+
+
+@router.get("/options")
+async def get_options(request: Request, caller: CallerDep) -> Options:
+    """What this caller can choose from. Also a way to check a token without using up a run."""
+    cap = request.app.state.settings.runs_per_tester_per_day
+    return Options(
+        arms=[ArmOut(name=n, model=m) for n, m in request.app.state.arm_models.items()],
+        runs_per_day=None if caller.operator else cap,
+    )
 
 
 @router.post("/runs", status_code=status.HTTP_201_CREATED)

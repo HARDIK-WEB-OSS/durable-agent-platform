@@ -84,9 +84,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.middleware("http")(security_headers(settings.app_env == "production"))
     app.state.settings = settings
     app.state.tokens = TokenTable.from_settings(settings)
-    app.state.arms = set(configured_arms(settings)) | (
-        {AUTO_ARM} if settings.router_policy else set()
-    )
+    arm_models: dict[str, str | None] = {
+        name: arm.model for name, arm in configured_arms(settings).items()
+    }
+    if settings.router_policy:
+        arm_models[AUTO_ARM] = None  # the router picks the model
+    app.state.arm_models = arm_models
+    app.state.arms = set(arm_models)
     app.state.disabled_tools = set() if settings.python_exec_enabled else {"python_exec"}
     app.include_router(router)
     app.include_router(ops)
