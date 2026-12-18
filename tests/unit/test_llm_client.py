@@ -19,6 +19,7 @@ from dap.llm.client import (
     ModelConfig,
     StructuredOutputError,
     estimate_prompt_tokens,
+    failed_generation,
     function_tools,
     reasoning_tokens,
 )
@@ -388,9 +389,10 @@ def tool_reply(name: str, arguments: str) -> SimpleNamespace:
     )
 
 
-def model_output_rejected() -> Exception:
+def model_output_rejected(generation: str = "") -> Exception:
+    body = {"error": {"code": "tool_use_failed", "failed_generation": generation}}
     return BadRequestError(
-        'GroqException - {"error":{"code":"tool_use_failed","failed_generation":""}}',
+        f"GroqException - {json.dumps(body)}",
         model="groq/openai/gpt-oss-120b",
         llm_provider="groq",
     )
@@ -436,6 +438,49 @@ async def test_rejected_output_counts_as_a_bad_reply(fake_litellm: FakeFactory) 
     assert info.value.result.calls == 2
     assert info.value.result.cost_usd == 0.0
     assert len(fake.requests) == 2
+
+
+async def test_rejected_but_valid_answer_is_used(fake_litellm: FakeFactory) -> None:
+    # Seen live: gpt-oss on Groq writes the final answer as JSON text instead of a function
+    # call, Groq rejects it under tool_choice "required", and the answer is in the error.
+    answer = '{"tool": "final_answer", "thought": "done", "tool_input": "395"}'
+    fake = fake_litellm([model_output_rejected(answer)])
+    client = make_client(httpx.MockTransport(lambda r: httpx.Response(500)))
+    action, result = await client.complete_structured(
+        native_model(), [{"role": "user", "content": "hi"}], Action, functions=["final_answer"]
+    )
+    assert (action.tool, action.tool_input) == ("final_answer", "395")
+    assert (result.calls, result.cost_usd) == (1, 0.0)
+    assert len(fake.requests) == 1
+
+
+async def test_rejected_invalid_text_is_sent_back_for_repair(fake_litellm: FakeFactory) -> None:
+    fake = fake_litellm(
+        [
+            model_output_rejected("I think it is 395"),
+            '{"thought": "ok", "tool": "final_answer", "tool_input": "395"}',
+        ]
+    )
+    client = make_client(httpx.MockTransport(lambda r: httpx.Response(500)))
+    action, result = await client.complete_structured(
+        native_model(), [{"role": "user", "content": "hi"}], Action, functions=["final_answer"]
+    )
+    assert action.tool_input == "395"
+    assert result.calls == 2
+    repair = fake.requests[1]["messages"]
+    assert repair[-2] == {"role": "assistant", "content": "I think it is 395"}
+    assert "did not match the JSON schema" in repair[-1]["content"]
+
+
+def test_failed_generation_is_read_only_from_a_provider_error_body() -> None:
+    def bad(message: str) -> BadRequestError:
+        return BadRequestError(message, model="m", llm_provider="groq")
+
+    assert failed_generation(model_output_rejected('{"a": 1}')) == '{"a": 1}'
+    assert failed_generation(model_output_rejected()) == ""
+    assert failed_generation(bad("GroqException - no body")) == ""
+    assert failed_generation(bad('GroqException - {"error": "tool_use_failed"}')) == ""
+    assert failed_generation(bad("GroqException - {not json")) == ""
 
 
 def test_local_models_never_use_native_tools() -> None:

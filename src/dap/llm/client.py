@@ -60,8 +60,13 @@ class ModelOutputError(LLMError):
     """The provider rejected the model's own output (invalid JSON or tool call).
 
     A model failure, not an infrastructure one: it counts as a bad reply, like invalid JSON
-    from a local model, instead of failing the step.
+    from a local model, instead of failing the step. `generation` is the rejected text when
+    the provider returns it.
     """
+
+    def __init__(self, message: str, generation: str = "") -> None:
+        super().__init__(message)
+        self.generation = generation
 
 
 MODEL_OUTPUT_CODES = ("tool_use_failed", "json_validate_failed")
@@ -311,6 +316,25 @@ def is_model_output_error(exc: BadRequestError) -> bool:
     return any(code in str(exc) for code in MODEL_OUTPUT_CODES)
 
 
+def failed_generation(exc: BadRequestError) -> str:
+    """The text a provider refused to return, from its error body; "" when there is none.
+
+    gpt-oss on Groq sometimes writes its final answer as plain JSON instead of calling a
+    function. With tool_choice "required" Groq rejects it, but the answer is in the error.
+    """
+    text = str(exc)
+    start = text.find("{")
+    if start < 0:
+        return ""
+    try:
+        body, _ = json.JSONDecoder().raw_decode(text, start)
+    except json.JSONDecodeError:
+        return ""
+    error = body.get("error") if isinstance(body, dict) else None
+    generation = error.get("failed_generation") if isinstance(error, dict) else None
+    return generation if isinstance(generation, str) else ""
+
+
 def strip_code_fence(text: str) -> str:
     stripped = text.strip()
     if stripped.startswith("```"):
@@ -372,7 +396,7 @@ class LLMClient:
                 await asyncio.sleep(delay)
             except BadRequestError as exc:
                 if is_model_output_error(exc):
-                    raise ModelOutputError(str(exc)[-300:]) from exc
+                    raise ModelOutputError(str(exc)[-300:], failed_generation(exc)) from exc
                 raise LLMCallError(model, calls, time.perf_counter() - start, exc) from exc
             except Exception as exc:
                 raise LLMCallError(model, calls, time.perf_counter() - start, exc) from exc
@@ -454,12 +478,12 @@ class LLMClient:
             reasoning_tokens=reasoning_tokens(response.usage),
         )
 
-    def rejected_reply(self, model: ModelConfig, wall_s: float) -> LLMResult:
+    def rejected_reply(self, model: ModelConfig, wall_s: float, content: str = "") -> LLMResult:
         """A reply the provider refused to return; it reports no usage, so none is counted."""
         return LLMResult(
             arm=model.arm,
             model=model.model,
-            content="",
+            content=content,
             tokens_in=0,
             tokens_out=0,
             cost_usd=0.0,
@@ -500,10 +524,13 @@ class LLMClient:
                     response_format=json_schema_format(schema),
                     tools=tools,
                 )
-            except ModelOutputError:
-                result = self.rejected_reply(model, time.perf_counter() - start)
-                total = result if total is None else total.merged(result)
-                continue
+            except ModelOutputError as exc:
+                if not exc.generation:
+                    result = self.rejected_reply(model, time.perf_counter() - start)
+                    total = result if total is None else total.merged(result)
+                    continue
+                # The rejected text may still be a valid reply: check it like any other.
+                result = self.rejected_reply(model, time.perf_counter() - start, exc.generation)
             total = result if total is None else total.merged(result)
             try:
                 return schema.model_validate_json(strip_code_fence(result.content)), total
